@@ -1,4 +1,4 @@
-import { applyCalendarReply, calendarDate, calendarWritePrompt, loadMemoryCalendar } from "./memory-calendar";
+import { sharedCalendar, applyCalendarReply, calendarDate, calendarWritePrompt, loadMemoryCalendar } from "./memory-calendar";
 import { facingArrivalInstruction } from "./facing-arrival";
 import { formatPromptTimestamp, resolvePromptTimeAware } from "./prompt-time";
 import { loadShownImageDataUrl, FACING_REFERENCE_IMAGE_CONTEXT } from "./shown-image";
@@ -7,7 +7,7 @@ import { jsonrepair } from "jsonrepair";
 import { throwIfAborted } from "./abort-utils";
 import {facingReplyFormatInstruction,parseFacingReplyParts,type FacingSegment} from "./facing-reply-format";
 import type { ChatMessage } from "./chat-storage";
-import { sendLLMRequest } from "./chat-engine";
+import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
 import type { Character } from "./character-types";
 import { facingReplyLength, facingParticipantIds, facingPromptTurns, groupFacingScenes, loadFacingUsableAssets, facingTurnText, type FacingAsset, type FacingCharacterSettings, type FacingMeeting, type FacingSceneGroup } from "./facing-storage";
 import { assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
@@ -106,7 +106,7 @@ export function chooseFacingSpeakers(ids: string[]): string[] {
   return order.slice(0, Math.max(1, Math.ceil(Math.random() * order.length)));
 }
 
-export async function generateFacingReply(options: {
+type FacingReplyOptions = {
   character: Character;
   meeting: FacingMeeting;
   settings: FacingCharacterSettings;
@@ -118,7 +118,18 @@ export async function generateFacingReply(options: {
   visualActivity?: string;
   illustrate?: boolean;
   deferVisual?: boolean;
-}): Promise<{ replies: FacingReply[] }> {
+};
+export async function generateFacingReply(options:FacingReplyOptions) {
+  const result=await facingRequest(options,false);
+  if(!("replies" in result) || !result.replies) throw new Error("未生成见面回复");
+  return {replies:result.replies};
+}
+export async function previewFacingPromptPayload(options:FacingReplyOptions) {
+  const result=await facingRequest(options,true);
+  if(!result.messages) throw new Error("未生成见面预览");
+  return result;
+}
+async function facingRequest(options:FacingReplyOptions, preview:boolean) {
   const { character, settings, scene, scenes, signal } = options;
   const turns = facingPromptTurns(options.meeting);
   const visibleIds = new Set(turns.map(turn => turn.id));
@@ -240,8 +251,10 @@ export async function generateFacingReply(options: {
   const calendarScope = { characterId: character.id, identityId: identity?.id };
   const calendarDay = calendarDate(calendarInput?.at ?? new Date().toISOString());
   const calendarText = calendarInput?.role === "user" ? facingTurnText(calendarInput) : "";
-  const calendarPrompt = useMemory && !multi ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "facing", calendarText, calendarDay, true) : "";
-  if (calendarPrompt) messages.push({ role: "system", content: calendarPrompt });
+  const shared = useMemory && multi ? sharedCalendar(cast,identity?.id,"facing",calendarText,calendarDay,true) : undefined;
+  const calendarPrompt = shared?.prompt ?? (useMemory && !multi ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "facing", calendarText, calendarDay, true) : "");
+  if (calendarPrompt) messages.push({ role: "system", content: calendarPrompt, _debugMeta:{marker:"calendar_write"} });
+  if (preview) return {messages:previewMessagesForApi(api,preset,messages),characterName:character.name,model:api.defaultModel,presetName:preset?.name??"无预设"};
   const output = await sendLLMRequest(api, preset, messages, [], { characterName: character.name, userName: identity?.name }, { appId: "facing", appTags: ["facing"], signal });
   const text = cleanStreamText(output, { stripXmlTags: ["think", "thinking", "analysis", "reasoning"] }).trim();
   const unfenced = text.replace(/^```(?:json)?\s*|\s*```$/gi, "");
@@ -269,7 +282,8 @@ export async function generateFacingReply(options: {
     replies[replies.length - 1].visualRating = typeof parsed.image_rating === "string" ? parsed.image_rating : undefined;
   }
   if (calendarPrompt && calendarInput && parsed.calendar_memory && !signal?.aborted) {
-    void applyCalendarReply(calendarScope, "facing", calendarInput.id, calendarText, calendarDay, parsed.calendar_memory).catch(console.warn);
+    if(shared) void shared.write(calendarInput.id,parsed.calendar_memory).catch(console.warn);
+    else void applyCalendarReply(calendarScope, "facing", calendarInput.id, calendarText, calendarDay, parsed.calendar_memory).catch(console.warn);
   }
   return { replies };
 }

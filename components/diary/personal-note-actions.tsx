@@ -382,10 +382,13 @@ export function PersonalNoteReactionHistory({ identityId, onBack }: { identityId
     const date = new Date(item.createdAt);
     return Number.isNaN(date.getTime()) ? "日期不详" : formatIsoDate(date);
   };
+  const today = new Date();
+  const startDay = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1 - Number(dateFilter));
+  const from = formatIsoDate(startDay), through = formatIsoDate(today);
   const groups = new Map<string, NoteReaction[]>();
   for (const item of items) {
     const date = dateKey(item);
-    if ((characterFilter && item.characterId !== characterFilter) || (dateFilter && date !== dateFilter)) continue;
+    if ((characterFilter && item.characterId !== characterFilter) || (dateFilter && (date < from || date > through))) continue;
     const group = groups.get(date) ?? [];
     group.push(item);
     groups.set(date, group);
@@ -403,7 +406,10 @@ export function PersonalNoteReactionHistory({ identityId, onBack }: { identityId
             <option value="">全部角色</option>
             {[...roleOptions].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select></label>
-          <label>日期<input aria-label="筛选偷看日期" type="date" value={dateFilter} onChange={event => setDateFilter(event.target.value)} /></label>
+          <label>日期<select aria-label="筛选偷看日期" value={dateFilter} onChange={event => setDateFilter(event.target.value)}>
+            <option value="">全部时间</option>
+            {[3, 7, 30].map(days => <option key={days} value={days}>最近 {days} 天</option>)}
+          </select></label>
           {(characterFilter || dateFilter) && <button type="button" onClick={() => { setCharacterFilter(""); setDateFilter(""); }}>清空筛选</button>}
         </div>}
         {error ? <p className="note-action-error" role="alert">{error}</p> : groups.size

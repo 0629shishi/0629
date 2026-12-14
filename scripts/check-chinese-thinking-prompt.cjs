@@ -57,6 +57,7 @@ async function main() {
         "./chat-avatar-intent": { findUserAvatarChangeIntent: () => null },
         "./memory-calendar": {
             calendarDate: value => value,
+            sharedCalendar: () => ({ prompt: "" }),
             calendarWritePrompt: () => "",
             loadMemoryCalendar: () => ({}),
             splitCalendarReply: text => ({ text, actions: [] }),

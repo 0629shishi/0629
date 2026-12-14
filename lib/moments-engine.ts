@@ -1168,7 +1168,7 @@ export function parseMomentPostResponse(rawText: string, userName?: string, char
         const photoUseReferenceImage = mode ? ["使用参考图", "角色出镜", "两人同框"].includes(mode)
             : /自拍|对镜拍|selfie/i.test(photoDescription);
         return content ? { content, photoDescription, photoUseReferenceImage,
-            photoUseUserReferenceImage: descriptionNeedsUserReference(photoDescription, userName), photoNoPeople: mode === "无人空景" } : null;
+            photoUseUserReferenceImage: descriptionNeedsUserReference(photoDescription, userName), photoNoPeople: false } : null;
     }
     const photoNoPeople = Boolean(photoDescription && (mode === "无人空景" || isMomentEmptyScene(photoDescription)));
     const legacyCharacterVisible = Boolean(photoDescription && (

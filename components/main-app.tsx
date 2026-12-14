@@ -232,6 +232,11 @@ export function MainApp() {
   const [welcomeDone,setWelcomeDone] = useState(false);
   const [preparedDesktopTheme, setPreparedDesktopTheme] = useState<PreparedDesktopTheme | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [skipIntro, setSkipIntro] = useState<boolean>();
+  useEffect(() => {
+    try { setSkipIntro(localStorage.getItem("momo.skipIntro") === "1"); }
+    catch { setSkipIntro(false); }
+  }, []);
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [kvHydrateFailed, setKvHydrateFailed] = useState(false);
   const [initAttempt, setInitAttempt] = useState(0);
@@ -314,7 +319,8 @@ export function MainApp() {
 
   return (
     <AccountGate>
-      {!splashDismissed ? (
+      {!splashDismissed && !(skipIntro && hydrated) ? (
+        skipIntro !== false ? <main className="app-root" role="status" style={{display:"grid", placeItems:"center", background:"var(--c-bg, #f6f6f6)", color:"var(--c-text)"}}>正在读取本机数据…</main> :
         <SplashScreen ready={hydrated} onEnter={() => setSplashDismissed(true)} />
       ) : (
         <main className="app-root">

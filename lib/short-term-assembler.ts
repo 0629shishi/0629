@@ -68,6 +68,7 @@ export type NativeTimelineEntry = {
     sessionId?: string;
     chatAccountId?: string;
     userNickname?: string;
+    facingIdentityId?: string | null;
     groupSessionId?: string; // for group chat: which group session
     groupName?: string;      // for group chat: display name of the group
     timestamp: string; // ISO date
@@ -883,7 +884,7 @@ function* assembleNativeTimeline(
                 if (!body) continue;
                 const author = turn.role === "user" ? userName : turn.speakerName ?? charName;
                 const label = formatPromptEventLabel("面对面", turn.at, timeAware, timestampOptions);
-                entries.push({ id: turn.id, sessionId: turn.memorySessionId ?? meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
+                entries.push({ id: turn.id, facingIdentityId:meeting.identityId, sessionId: turn.memorySessionId ?? meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
                     timestamp: turn.at, content: `${label} ${author}（${turn.sceneName}）：${body}` });
             }
         }
@@ -1313,12 +1314,13 @@ export function prepareShortTermContext(
             ...timeline.filter(entry => survivingEntryIds.has(getNativeTimelineEntryKey(entry))).map(entry => entry.id)]);
         const chatDays: NativeTimelineEntry[] = appId === "chat" ? history.filter(message => message.role === "user")
             .map(message => ({ id: message.id, timestamp: message.createdAt, content: "", authorType: "user", sourceApp: "chat", sourceDetail: "direct" })) : [];
-        const calendarTimeline = appId !== "chat" ? timeline : timeline.filter(entry => entry.sourceApp !== "chat" || entry.sourceDetail !== "direct" || (entry.chatAccountId ?? null) === (options?.chatAccountId ?? null));
+        const calendarTimeline = timeline.filter(entry => entry.sourceApp !== "chat"
+            || (entry.chatAccountId ?? null) === (options?.chatAccountId ?? null));
         const calendar = recallCalendar({
             characterId,
             identityId: options?.calendarIdentityId === undefined
                 ? resolveUserIdentity(characterId, appId)?.id : options.calendarIdentityId,
-        }, [...calendarTimeline, ...chatDays], input, sentIds, options?.afterTimestamp, appId);
+        }, [...calendarTimeline, ...chatDays], input, sentIds, options?.afterTimestamp, appId, history.slice(-3,-1).map(m => m.content).join("\n"));
         if (calendar) {
             recentBlocks.push({ tag: "memory_calendar", content: calendar });
             unifiedRecentItems.push({ kind: "event", sourceApp: appId, sourceTag: "memory_calendar", timestamp: new Date().toISOString(), text: calendar });

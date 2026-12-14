@@ -101,7 +101,7 @@ async function main() {
     await diary.deletePersonalNoteReaction(legacy, null);
     assert.ok(!short.loadManualShortMemories("a").some(entry => entry.id === legacyMemoryId));
     await diary.savePersonalNoteReaction({ ...second, id: "date-filter-b", characterId: "b", characterName: "明萱",
-        createdAt: "2025-04-12T12:00:00", text: "日期筛选测试" }, false);
+        createdAt: new Date(Date.now()-5*86400000).toISOString(), text: "日期筛选测试" }, false);
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -111,9 +111,9 @@ async function main() {
     await act(async () => { props(container.querySelector("select")).onChange({ target: { value: "b" } }); });
     assert.equal(container.querySelectorAll(".diary-entry-card").length, 1);
     assert.match(container.querySelector(".diary-entry-card").textContent, /明萱/);
-    await act(async () => { props(container.querySelector('input[type="date"]')).onChange({ target: { value: "2025-04-13" } }); });
+    await act(async () => { props(container.querySelector('select[aria-label="筛选偷看日期"]')).onChange({ target: { value: "3" } }); });
     assert.match(container.textContent, /没有符合筛选条件/);
-    await act(async () => { props(container.querySelector('input[type="date"]')).onChange({ target: { value: "2025-04-12" } }); });
+    await act(async () => { props(container.querySelector('select[aria-label="筛选偷看日期"]')).onChange({ target: { value: "7" } }); });
     assert.equal(container.querySelectorAll(".note-reaction-date-group").length, 1);
     assert.match(container.querySelector(".note-reaction-date-group").textContent, /日期筛选测试/);
     await act(async () => { root.unmount(); });

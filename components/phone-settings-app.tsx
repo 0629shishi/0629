@@ -116,6 +116,9 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
     const [combinedFloatingTools, setCombinedFloatingTools] = useState(false);
     const [floatingDockEnabled, setFloatingDockEnabled] = useState(false);
     const [floatingDockSheetOpen, setFloatingDockSheetOpen] = useState(false);
+    const [skipIntro, setSkipIntro] = useState(() => {
+        try { return localStorage.getItem("momo.skipIntro") === "1"; } catch { return false; }
+    });
     const [keepAlive, setKeepAlive] = useState(false);
     // 角色电脑：施工中弹窗（返回 / 仍要看看）
     const pageBodyRef = useRef<HTMLDivElement | null>(null);
@@ -434,6 +437,17 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                         </div>
                         <div className="settings-realtime-section">
                             <h3 className="settings-menu-section-title">Runtime</h3>
+                            <div className="app-card card-featured settings-toggle-card">
+                                <span className="card-icon card-icon-glass"><GlassIcon name="time-aware" /></span>
+                                <div className="card-featured-body">
+                                    <div className="card-featured-label">跳过开场动画</div>
+                                    <div className="card-featured-desc">下次启动时，数据加载完成后自动进入桌面</div>
+                                </div>
+                                <Toggle checked={skipIntro} className="settings-toggle-control" onChange={value => {
+                                    try { localStorage.setItem("momo.skipIntro", value ? "1" : "0"); setSkipIntro(value); }
+                                    catch { window.alert("无法保存本机启动设置"); }
+                                }} />
+                            </div>
                             <div className="app-card card-featured settings-toggle-card">
                                 <span className="card-icon card-icon-glass">
                                     <GlassIcon name="time-aware" />

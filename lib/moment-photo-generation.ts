@@ -30,7 +30,7 @@ async function generatePhoto(description: string, options: MomentPhotoOptions, l
     const identityId = options.identityId ?? loadChatScope().userIdentityId;
     const identity = identityId ? loadUserIdentities().find(item => item.id === identityId)
         : resolveUserIdentity(options.characterId, "moments");
-    const noPeople = options.noPeople === true || (!legacy && isMomentEmptyScene(description));
+    const noPeople = !legacy && (options.noPeople === true || isMomentEmptyScene(description));
     async function available(ref: { assetId?: string; enabled?: boolean } | undefined) {
         return Boolean(ref?.enabled !== false && ref?.assetId && await getChatImageFromIndexedDB(ref.assetId).catch(() => null));
     }

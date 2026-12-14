@@ -19,7 +19,6 @@ import { fileToUserAvatarDataUrl } from "@/lib/user-avatar-image";
 
 export type StoryBranchCreateInput = {
   name: string;
-  storyDate?: string;
   inheritRecentMemory: boolean;
   independentStory: boolean;
   readOpeningRecentMemory?: boolean;
@@ -75,7 +74,6 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
   const [selectedCharacterIds, setSelectedCharacterIds] = useState<string[]>([]);
   const [groupName, setGroupName] = useState("");
   const [branchName, setBranchName] = useState("");
-  const [storyDate, setStoryDate] = useState("");
   const [inheritRecentMemory, setInheritRecentMemory] = useState(false);
   const [independentStory, setIndependentStory] = useState(false);
   const [readOpeningRecentMemory, setReadOpeningRecentMemory] = useState(false);
@@ -177,13 +175,11 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setCreatingBranch(true);setBranchError("");
     try { await props.onBranchCreate({
       name,
-      storyDate: storyDate || undefined,
       inheritRecentMemory: independentStory ? false : inheritRecentMemory,
       independentStory,
       readOpeningRecentMemory: independentStory && readOpeningRecentMemory,
     });
     setBranchName("");
-    setStoryDate("");
     setInheritRecentMemory(false);
     setIndependentStory(false);
     setReadOpeningRecentMemory(false);
@@ -469,15 +465,8 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
           <section className="story-dialog" role="dialog" aria-modal="true" aria-label="增加分线">
             <header><strong>增加分线</strong><button type="button" disabled={creatingBranch} onClick={() => setBranchModalOpen(false)}><XMarkIcon width={16} /></button></header>
             <label className="story-settings-field"><span>分线命名</span><input autoFocus disabled={creatingBranch} value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后" /></label>
-            <label className="story-settings-field"><span>剧情日期</span><input type="date" value={storyDate} onChange={event => setStoryDate(event.target.value)} /></label>
-            <div className="story-settings-inline">{["同一天", "次日"].map((label, offset) => <button type="button" key={label} onClick={() => {
-              const currentDate = props.sessions.find(item => item.id === props.activeSessionId)?.storyDate;
-              const date = currentDate ? new Date(currentDate + "T12:00:00") : new Date();
-              date.setDate(date.getDate() + offset);
-              setStoryDate([date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-"));
-            }}>{label}</button>)}</div>
             <label className="story-settings-toggle-row">
-              <span><strong>{independentStory ? "开场接入角色最近记忆" : "接入最近记忆"}</strong><small>{independentStory ? "只读取创建时的最近记忆，独立剧情不自动写回角色记忆" : "继承创建分线前的短期记忆；选择后不可逆"}</small></span>
+              <span><strong>{independentStory ? "开场接入角色最近记忆" : "接入最近记忆"}</strong><small>{independentStory ? "只读取创建时的最近记忆，独立剧情不自动写回角色记忆" : "接入主线和其他先前分线的短期记忆。关闭后从创建时开始，创建后不可更改。普通分线的经历仍会被主线记住。"}</small></span>
               <input type="checkbox" checked={independentStory ? readOpeningRecentMemory : inheritRecentMemory} disabled={creatingBranch} onChange={(event) => independentStory ? setReadOpeningRecentMemory(event.target.checked) : setInheritRecentMemory(event.target.checked)} />
             </label>
             <label className="story-settings-toggle-row">

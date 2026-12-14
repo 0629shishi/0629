@@ -1,3 +1,5 @@
+import { estimateTokens } from "./token-counter";
+import { loadMemoryConfig } from "./memory-storage";
 import { formatIsoDate, getWeekDates, getWeekStartIso } from "./calendar-utils";
 import { FACING_MAP_PREFIX, loadFacingAtlas, mapPlacePath } from "./facing-map-storage";
 import { kvGet, kvKeysWithPrefix, kvUpdatePersisted, registerDynamicPrefix } from "./kv-db";
@@ -7,30 +9,37 @@ import type { NativeTimelineEntry } from "./short-term-assembler";
 export const MEMORY_CALENDAR_PREFIX = "ai_phone_memory_calendar_v1:";
 registerDynamicPrefix(MEMORY_CALENDAR_PREFIX);
 export const MEMORY_CALENDAR_CHANGED = "memory-calendar-changed";
-export const CALENDAR_SOURCES = { chat: "聊天", story: "剧情", facing: "面对面", map: "地图", game: "游戏", moments: "朋友圈", manual: "手动" } as const;
+export const CALENDAR_SOURCES = { chat: "私聊", group: "群聊", story: "剧情", facing: "面对面", map: "地图", game: "游戏", moments: "朋友圈", manual: "手动" } as const;
 export type CalendarSource = keyof typeof CALENDAR_SOURCES;
 export const CALENDAR_TAGS = [
   { id: "chat", name: "聊天", icon: "💬" }, { id: "plan", name: "约定", icon: "📅" },
   { id: "event", name: "记录", icon: "📝" }, { id: "meet", name: "见面", icon: "👥" },
   { id: "trip", name: "出行", icon: "📍" }, { id: "about", name: "关于我", icon: "👤" },
-  { id: "intimate", name: "爱爱", icon: "♡" },
+  { id: "date", name: "约会", icon: "💗" }, { id: "intimate", name: "爱爱", icon: "♡" },
 ];
 export const CALENDAR_ICONS = ["📝", "🎮", "🌙", "🍽", "🎬", "🎵", "📍", "📅", "💬", "👥", "👤", "♡"];
 
 export type MemoryCalendarTag = {
-  id: string; name: string; icon: string; automatic: boolean; rule: string; sources: CalendarSource[];
+  id: string; name: string; icon: string; color?: string; visible?: boolean; automatic: boolean; rule: string; sources: CalendarSource[];
 };
 export type CalendarMemory = {
   id: string; date: string; title: string; tags: string[]; source: CalendarSource; sourceId?: string;
   status: "record" | "planned" | "done" | "cancelled"; important?: boolean; edited?: boolean;
+  first?: boolean; anniversary?: boolean; sessionId?: string;
   previousPlan?: { date: string; status: "planned" };
 };
+export type CalendarMode = "off" | "local" | "smart";
+export type CalendarAppearance = { size: number; columns: number; rows: number; height: number };
 export type MemoryCalendarState = {
+  mode: CalendarMode; smartSources: CalendarSource[]; appearance: CalendarAppearance;
+  showFirst: boolean; showCycle: boolean;
   view: "month" | "week"; sources: CalendarSource[]; autoPlans: boolean;
   tags: MemoryCalendarTag[]; records: CalendarMemory[]; hidden: string[]; scans: Record<string, string[]>;
 };
-type Scope = { characterId: string; identityId?: string | null };
+export type Scope = { characterId: string; identityId?: string | null };
 const empty = (): MemoryCalendarState => ({
+  mode: "local", smartSources: ["chat","story","facing"], showFirst: true, showCycle: false,
+  appearance: { size: 5, columns: 3, rows: 2, height: 58 },
   view: "month", sources: Object.keys(CALENDAR_SOURCES) as CalendarSource[], autoPlans: true,
   tags: [], records: [], hidden: [], scans: {},
 });
@@ -41,13 +50,50 @@ function parse(raw: string | null) {
   catch { return empty(); }
 }
 
-export const loadMemoryCalendar = (scope: Scope) => parse(kvGet(key(scope)));
+const defaultsKey = MEMORY_CALENDAR_PREFIX + "defaults";
+export const globalCalendar = () => parse(kvGet(defaultsKey));
+const inherits = (raw:string|null) => !raw || !/"mode"\s*:/.test(raw);
+export const followsDefault = (scope:Scope) => inherits(kvGet(key(scope)));
+export const loadMemoryCalendar = (scope: Scope) => {
+  const raw = kvGet(key(scope)), local = parse(raw), base = globalCalendar();
+  const merged = new Map(base.tags.map(t => [t.id, t]));
+  for (const t of local.tags) merged.set(t.id, t);
+  return { ...local, mode: inherits(raw) ? base.mode : local.mode, tags: [...merged.values()] };
+};
+export async function setCalendarMode(scope: Scope, mode: CalendarMode | "inherit", global = false) {
+  await kvUpdatePersisted(global ? defaultsKey : key(scope), raw =>
+    JSON.stringify({...parse(raw), mode: mode === "inherit" ? undefined : mode}));
+  window.dispatchEvent(new Event(MEMORY_CALENDAR_CHANGED));
+}
+export async function setGlobalCalendarTag(tag: MemoryCalendarTag, remove = false) {
+  await kvUpdatePersisted(defaultsKey, raw => {
+    const data = parse(raw);
+    data.tags = data.tags.filter(t=>t.id!==tag.id);
+    if (!remove) data.tags.push(tag);
+    return JSON.stringify(data);
+  });
+  window.dispatchEvent(new Event(MEMORY_CALENDAR_CHANGED));
+}
+export function calendarTags(state: MemoryCalendarState): MemoryCalendarTag[] {
+  const colors = ["#509673","#577cd3","#a48c74","#dc9155","#389aa7","#986db7","#ce6284","#bd4959"];
+  const rules: Record<string,string> = { meet:"实际见面", trip:"共同外出", date:"实际约会", intimate:"已发生的亲密互动", about:"明确的个人喜好、习惯、身份或工作", plan:"双方确认的约定" };
+  const builtins = CALENDAR_TAGS.map((t,i): MemoryCalendarTag => ({
+    ...t, color: colors[i], automatic:true, sources:Object.keys(CALENDAR_SOURCES) as CalendarSource[],
+    rule:rules[t.id] || "",
+  }));
+  const map = new Map(builtins.map(t=>[t.id,t]));
+  for(const t of state.tags) map.set(t.id,{...map.get(t.id),...t});
+  return [...map.values()];
+}
+export const isSmart = (state:MemoryCalendarState, source:CalendarSource) =>
+  state.mode === "smart" && state.smartSources.includes(source);
+
 
 export async function updateMemoryCalendar(scope: Scope, change: (state: MemoryCalendarState) => void) {
   await kvUpdatePersisted(key(scope), raw => {
     const state = parse(raw);
     change(state);
-    return JSON.stringify(state);
+    return JSON.stringify(inherits(raw) && state.mode === "local" ? {...state,mode:undefined} : state);
   });
   if (typeof window !== "undefined") window.dispatchEvent(new Event(MEMORY_CALENDAR_CHANGED));
 }
@@ -72,8 +118,15 @@ const record = (id: string, date: string, title: string, tags: string[], source:
 
 export function getCalendarRecords(scope: Scope, state: MemoryCalendarState, timeline: NativeTimelineEntry[]) {
   const items = new Map<string, CalendarMemory>();
+  if(state.mode === "off") return state.records.filter(item=>!state.hidden.includes(item.id));
+  const overrides = new Map(state.tags.map(tag=>[tag.id,tag]));
+  const automatic = (item:CalendarMemory) => {
+    item.tags = item.tags.filter(id => { const tag=overrides.get(id); return !tag || (tag.automatic && tag.sources.includes(item.source)); });
+    if(item.tags.length) items.set(item.id,item);
+  };
   const sourceIds = new Set(timeline.map(entry => entry.id));
   const trips = new Set<string>();
+  const seenMeetings = new Map<string,string>();
   if (state.records.some(item => item.source === "story" && item.sourceId && !sourceIds.has(item.sourceId))) {
     for (const session of loadStorySessions()) {
       if (session.independentStory || !(session.participantIds ?? [session.characterId]).includes(scope.characterId)) continue;
@@ -89,21 +142,24 @@ export function getCalendarRecords(scope: Scope, state: MemoryCalendarState, tim
       if (!date) continue;
       trips.add(visit.meetingId);
       sourceIds.add(visit.id + ":arrival");
-      items.set("trip:" + visit.id, record("trip:" + visit.id, date, "一起去了" + mapPlacePath(atlas, visit.placeId), ["event", "meet", "trip"], "map", visit.id + ":arrival"));
+      automatic({...record("trip:" + visit.id, date, "一起去了" + mapPlacePath(atlas, visit.placeId), ["event", "meet", "trip"], "map", visit.id + ":arrival"), sessionId:visit.meetingId});
     }
   }
   for (const entry of timeline) {
+    if (!["chat","story","facing"].includes(entry.sourceApp)) continue;
     const date = calendarDate(entry.timestamp);
     if (!date) continue;
-    if (entry.sourceApp === "chat" && entry.sourceDetail === "direct" && entry.authorType === "user") {
-      const id = "chat:" + date;
-      items.set(id, record(id, date, "线上聊过", ["chat"], "chat"));
+    if (entry.sourceApp === "chat" && (entry.sourceDetail === "direct" || entry.sourceDetail === "group") && entry.authorType === "user") {
+      const group = entry.sourceDetail === "group";
+      const id = (group ? "group:" : "chat:") + date;
+      if(!items.has(id)) automatic(record(id, date, group ? "群聊互动" : "线上聊过", ["chat"], group ? "group":"chat"));
     } else if (entry.sourceApp === "facing" && !trips.has(entry.sessionId ?? "") && !entry.id.endsWith(":arrival")) {
-      const id = "meeting:" + (entry.sessionId ?? entry.id);
-      if (!items.has(id)) items.set(id, record(id, date, entry.content.slice(0, 140), ["event", "meet"], "facing", entry.id));
+      const key = entry.sessionId ?? entry.id;
+      if (!seenMeetings.has(key)) seenMeetings.set(key,date);
+      const id = "meeting:" + key + (seenMeetings.get(key) === date ? "" : ":" + date);
+      if (!items.has(id)) automatic({...record(id, date, entry.content.slice(0, 140), ["event", "meet"], "facing", entry.id),sessionId:entry.sessionId});
     } else if (entry.sourceApp === "story" && entry.sourceDetail === "story") {
-      const id = "story:" + entry.id;
-      items.set(id, record(id, date, entry.content.slice(0, 160), ["event"], "story", entry.id));
+      automatic(record("story:" + entry.id, date, entry.content.slice(0, 160), ["event"], "story", entry.id));
     }
   }
   const bySourceDate = new Map([...items.values()].filter(item => item.sourceId)
@@ -153,21 +209,23 @@ export function calendarStream(forward: (text: string) => void) {
 }
 
 export function calendarRules(state: MemoryCalendarState, source: CalendarSource) {
-  return state.tags.filter(tag => tag.automatic && tag.sources.includes(source));
+  return calendarTags(state).filter(tag => !["event","chat"].includes(tag.id) && tag.automatic && tag.sources.includes(source) && (tag.id !== "plan" || state.autoPlans));
 }
 
 const calendarChangesPlan = (text: string) => /改|换|推迟|提前|挪|延期|取消|不去了|不约|作废|完成|说好/.test(text);
 
 export function calendarWritePrompt(state: MemoryCalendarState, source: CalendarSource, input: string, date: string, jsonOutput = false) {
+  if (!isSmart(state,source)) return "";
   const rules = calendarRules(state, source).map(({ id, name, rule }) => ({ id, name, rule }));
-  if (!input.trim() || (!rules.length && !state.autoPlans)) return "";
-  const plans = state.autoPlans && calendarChangesPlan(input) ? state.records.filter(item => item.status === "planned" && item.date >= date
+  if (!input.trim() || !rules.length) return "";
+  const plansOn = rules.some(t=>t.id==="plan");
+  const plans = plansOn && calendarChangesPlan(input) ? state.records.filter(item => item.status === "planned" && item.date >= date
     && !state.hidden.includes(item.id) && (source === "story") === (item.source === "story")).slice(0, 12)
     .map(({ id, date, title }) => ({ id, date, title })) : [];
   return [
     "【记忆日历操作】对话基准日期：" + date + "。仅按用户原话或本轮剧情中明确发生的事实记录，猜测、否定和未确认的提议都跳过。",
-    "匹配规则：" + JSON.stringify(rules) + "。只有确实匹配才记录，tag 用规则 id；重要的明确偏好/身份可用 about；剧情中明确发生的见面可用 meet，普通聊天不记。",
-    state.autoPlans ? "待完成约定：" + JSON.stringify(plans) + "。明确约定用 plan，改期用 reschedule，取消用 cancel，明确完成用 complete。后三种只能指定列表中能唯一确定的 id，有歧义就先询问。日期必须明确，用 YYYY-MM-DD。" : "本轮只能记录已发生的事件。",
+    "匹配规则：" + JSON.stringify(rules) + "。只有确实匹配才记录，tag 用规则 id；同一事件有多个标签时每个标签一项，沿用同一摘要与证据。回忆按实际日期，时间不明则跳过。普通寒暄不记。",
+    plansOn ? "待完成约定：" + JSON.stringify(plans) + "。明确约定用 plan，改期用 reschedule，取消用 cancel，明确完成用 complete。后三种只能指定列表中能唯一确定的 id，有歧义就先询问。日期必须明确，用 YYYY-MM-DD。" : "本轮只能记录已发生的事件。",
     (jsonOutput ? "仅在有操作时于回复 JSON 顶层附 calendar_memory 数组。" : "仅在有操作时，于正常正文末尾附 <calendar_memory>JSON数组</calendar_memory>。"),
     source === "story" ? "事实证据可引用当前正文原句；约定的证据必须来自用户本轮原话。" : "证据必须来自用户本轮原话。",
     '数组每项为 {"action":"record","tag":"规则id","text":"一句话","date":"YYYY-MM-DD","evidence":"连续原文片段","id":"仅修改约定时的原ID"}。',
@@ -177,8 +235,10 @@ export function calendarWritePrompt(state: MemoryCalendarState, source: Calendar
 export async function applyCalendarReply(scope: Scope, source: CalendarSource, sourceId: string, input: string, date: string, actions: unknown, allowHistoricalTag?: string, narrative = "") {
   if (!Array.isArray(actions) || !actions.length || !sourceId || !input.trim()) return;
   await updateMemoryCalendar(scope, state => {
-    const allowed = new Set(calendarRules(state, source).map(tag => tag.id));
-    if (allowHistoricalTag && state.tags.some(tag => tag.id === allowHistoricalTag && tag.sources.includes(source))) allowed.add(allowHistoricalTag);
+    const current = loadMemoryCalendar(scope);
+    if (!isSmart(current,source) && !(allowHistoricalTag && current.mode==="smart")) return;
+    const allowed = new Set(calendarRules(current, source).map(tag => tag.id));
+    if (allowHistoricalTag && calendarTags(current).some(tag => tag.id === allowHistoricalTag && tag.sources.includes(source))) allowed.add(allowHistoricalTag);
     for (const action of actions.slice(0, 12) as CalendarReply[]) {
       if (!action || typeof action.evidence !== "string" || action.evidence.trim().length < 2) continue;
       const evidence = action.evidence.trim();
@@ -187,7 +247,7 @@ export async function applyCalendarReply(scope: Scope, source: CalendarSource, s
       const title = typeof action.text === "string" ? action.text.trim().slice(0, 160) : "";
       if (action.action === "reschedule" || action.action === "cancel" || action.action === "complete") {
         const event = state.records.find(item => item.id === action.id && item.status === "planned" && (source === "story") === (item.source === "story"));
-        if (!event || !state.autoPlans || state.hidden.includes(event.id)) continue;
+        if (!event || !allowed.has("plan") || !state.autoPlans || state.hidden.includes(event.id)) continue;
         if (/要不要|也许|可能|如果/.test(evidence)) continue;
         const previousDate = event.date;
         if (action.action === "reschedule" && eventDate >= date && /改|换|推迟|提前|挪|延期/.test(evidence)) event.date = eventDate;
@@ -197,47 +257,143 @@ export async function applyCalendarReply(scope: Scope, source: CalendarSource, s
         continue;
       }
       if (!title || state.hidden.includes(sourceId)) continue;
-      const planned = action.action === "plan" && state.autoPlans && eventDate >= date;
-      if (!planned && action.action !== "record") continue;
+      const planned = action.action === "plan" && state.autoPlans && allowed.has("plan") && eventDate >= date;
+      if (!planned && (action.action !== "record" || eventDate > date || !eventDate)) continue;
       const when = planned ? eventDate : eventDate && eventDate <= date ? eventDate : date;
       const tag = planned ? "plan" : action.tag === "about" ? "about" : action.tag;
-      if (!tag || (tag === "about" && /经期|月经|生理期/.test(title + evidence)) || (!planned && tag !== "about" && !(tag === "meet" && source === "story") && !allowed.has(tag))) continue;
-      const id = "auto:" + source + ":" + sourceId + ":" + tag;
-      if (state.hidden.includes(id) || state.records.some(item => item.id === id || (item.date === when && item.title === title && !state.hidden.includes(item.id)))) continue;
+      if (!tag || (tag === "about" && /经期|月经|生理期/.test(title + evidence)) || !allowed.has(tag)) continue;
+      const id = ["auto",source,sourceId,tag,when,title].join(":");
+      const previous = state.records.find(item=>item.sourceId===sourceId && item.date===when && item.title===title);
+      if (previous && !previous.edited && !state.hidden.includes(previous.id) && !planned) {
+        if (!previous.tags.includes(tag)) previous.tags.push(tag);
+        continue;
+      }
+      if (state.hidden.includes(id) || state.records.some(item=>item.id===id || (item.sourceId===sourceId && item.edited && item.tags.includes(tag))
+        || (item.date===when && item.title===title && item.tags.includes(tag)))) continue;
       state.records.push({ ...record(id, when, title, planned ? ["plan"] : ["event", tag], source, sourceId), status: planned ? "planned" : "record" });
     }
   });
 }
 
-export function recallCalendar(scope: Scope, timeline: NativeTimelineEntry[], query: string, sentIds: Set<string>, afterTimestamp?: string, source?: string) {
+/** Counts refer to distinct local dates. Individual records remain editable. */
+export function calendarCounts(items: CalendarMemory[]) {
+  const days = new Map<string,Set<string>>();
+  for (const item of items) {
+    if (item.status === "cancelled") continue;
+    for (const id of item.tags) {
+      if(!days.has(id)) days.set(id,new Set());
+      days.get(id)!.add(item.date);
+    }
+  }
+  return days;
+}
+
+export function firstEvents(items:CalendarMemory[]) {
+  const first = new Map<string,CalendarMemory>();
+  for (const item of items) {
+    if (item.status !== "record" || item.first === false) continue;
+    for (const id of item.tags) {
+      if(["chat","plan","about","event"].includes(id)) continue;
+      const prior = first.get(id);
+      if (!prior || (!prior.first && (item.first || item.date < prior.date))) first.set(id,item);
+    }
+  }
+  return new Set([...first.values()].map(item=>item.id));
+}
+export function calendarIndex(items:CalendarMemory[],showFirst=true) {
+  const first = showFirst ? firstEvents(items) : new Set<string>();
+  return items.filter(item => item.status !== "cancelled" && (item.first || item.important || first.has(item.id) || item.anniversary))
+    .sort((a,b)=>Number(!!b.important)-Number(!!a.important)||b.date.localeCompare(a.date));
+}
+function calendarPeriod(query:string, now:Date) {
+  const year=Number(query.match(/(\d{4})年/)?.[1] || now.getFullYear() - Number(query.includes("去年")));
+  const month=query.match(/(?:^|\D)(1[0-2]|0?[1-9])月(?:(\d{1,2})[日号])?/);
+  if (month) return [year,month[1].padStart(2,"0"),month[2]?.padStart(2,"0")].filter(Boolean).join("-");
+  if (/本周|这周|上周|上星期|这星期/.test(query)) return getWeekDates(addCalendarDays(getWeekStartIso(now),/上周|上星期/.test(query)?-7:0));
+  if (/上个?月|本月|这个?月/.test(query)) return formatIsoDate(new Date(now.getFullYear(),now.getMonth()-Number(/上个?月/.test(query)),1)).slice(0,7);
+  if (/去年|今年|\d{4}年/.test(query)) return String(year);
+  const day = query.match(/昨天|前天|今天|明天|后天/);
+  return day ? addCalendarDays(formatIsoDate(now), ["前天","昨天","今天","明天","后天"].indexOf(day[0])-2) : query.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+}
+function keywords(text:string) {
+  return new Set((text.toLowerCase().match(/[\u4e00-\u9fff]+|[a-z]{3,}/g)??[]).flatMap(word =>
+    /^[a-z]/.test(word) ? [word] : Array.from({length:word.length-1},(_,i)=>word.slice(i,i+2)))
+    .filter(word=>!["我们","你们","记得","那天","一起","今天","昨天","还有","那个","的是","什么","之前","时候"].includes(word)));
+}
+export function recallCalendar(scope: Scope, timeline: NativeTimelineEntry[], query: string, sentIds: Set<string>, afterTimestamp?: string, source="chat", context="") {
   if (!query.trim()) return "";
   const state = loadMemoryCalendar(scope);
-  const today = formatIsoDate(new Date());
-  const tags = [...CALENDAR_TAGS, ...state.tags].filter(tag => query.includes(tag.name) || (tag.id === "about" && /喜欢|不吃|工作|身份|习惯/.test(query))
-    || (tag.id === "meet" && /见过|见面/.test(query)) || (tag.id === "plan" && /约了|约好|安排|周末|改期/.test(query))
-    || ("rule" in tag && typeof tag.rule === "string" && /[\u4e00-\u9fa5a-z]{2,}/i.test(tag.rule) && tag.rule.split(/[、，；。\s]+/).some(word => word.length >= 2 && query.includes(word)))).map(tag => tag.id);
-  const weekly = /这周|本周|上周|上星期/.test(query) && /聊天|聊过|出行|出去|几次|哪几天/.test(query);
-  const named = state.records.some(item => item.title.length >= 2 && query.includes(item.title));
-  if (!tags.length && !weekly && !named) return "";
-  const records = getCalendarRecords(scope, state, timeline).filter(item => (!afterTimestamp || item.date >= calendarDate(afterTimestamp))
-    && (item.status !== "planned" || (source === "story") === (item.source === "story")));
-  const lines: string[] = [];
-  if (weekly) {
-    const week = getWeekDates(getWeekStartIso(new Date()));
-    const days = /上周|上星期/.test(query) ? week.map(date => addCalendarDays(date, -7)) : week;
-    const chats = records.filter(item => item.tags.includes("chat") && days.includes(item.date));
-    const trips = records.filter(item => item.tags.includes("trip") && days.includes(item.date));
-    lines.push("线上聊过 " + chats.length + " 天：" + chats.map(item => item.date).join("、"));
-    lines.push("出行 " + trips.length + " 次：" + trips.map(item => item.date).join("、"));
+  if(!isSmart(state,source as CalendarSource)) return "";
+  const now = new Date(), today=formatIsoDate(now), period=calendarPeriod(query,now);
+  const tags = calendarTags(state);
+  const hints:Record<string, RegExp>={trip:/出去|去了哪|出门|旅行/,chat:/聊过|私聊/,date:/约会/,intimate:/亲密互动/,meet:/见过|见面/,about:/喜欢|不吃|工作|身份|习惯/,plan:/约了|约好|安排|周末|改期/};
+  const matches=tags.filter(t=>query.includes(t.name)||hints[t.id]?.test(query)||t.rule.split(/[、，；。\s]+/).some(word=>word.length>=2&&query.includes(word)));
+  const records=getCalendarRecords(scope,state,timeline).filter(item=>item.status!=="cancelled" &&
+    (!afterTimestamp||item.date>=calendarDate(afterTimestamp)) &&
+    (item.status!=="planned" || (source==="story")===(item.source==="story")));
+  const inRange=period ? records.filter(r=>typeof period==="string"?r.date.startsWith(period):period.includes(r.date)):records;
+  const limit=Math.min(10000,Math.max(100,loadMemoryConfig().calendarTokenBudget??1000));
+  const lines:string[]=[], used=new Set<string>();
+  let cost=0;
+  function add(line:string){
+    const n=estimateTokens(line+"\n");
+    if(cost+n>limit) return false;
+    lines.push(line);cost+=n;return true;
   }
-  const hits = records.filter(item => item.status !== "cancelled" && !(item.status === "planned" && state.autoPlans && calendarChangesPlan(query)) && ((!item.sourceId || !sentIds.has(item.sourceId) || /第一次|哪天|几号|最早/.test(query))
-    || item.status === "planned") && (item.tags.some(tag => tags.includes(tag)) || (item.title.length >= 2 && query.includes(item.title))));
-  if (/第一次|最早/.test(query)) hits.sort((a, b) => a.date.localeCompare(b.date));
-  else hits.sort((a, b) => Number(b.status === "planned" && b.date >= today) - Number(a.status === "planned" && a.date >= today) || b.date.localeCompare(a.date));
-  for (const item of hits.slice(0, 6)) {
-    const alreadySent = item.sourceId && sentIds.has(item.sourceId);
-    lines.push(item.date + (item.status === "planned" ? "（已约定）" : "") + " " +
-      (alreadySent ? "（对应上文已有的事件）" : item.title.slice(0, 100)));
+  if (/几次|多少次|几天|多少天|统计|频率/.test(query)) {
+    const counts=calendarCounts(inRange);
+    for(const t of matches.length ? matches : tags.filter(t=>counts.has(t.id)&&t.id!=="event")){
+      const dates=[...counts.get(t.id)??[]];
+      add(t.name+"共 "+dates.length+" 天（同日合计一次）"+(dates.length && dates.length<=10?" "+dates.join("、"):""));
+    }
+  }
+  const words=keywords(query + (/那天|上次|那次|之前|当时/.test(query)?" "+context.slice(-240):""));
+  const oldest=/第一次|最早|首次/.test(query), latest=/上次|上一次|最近一次/.test(query);
+  const overlap=(r:CalendarMemory)=>r.sourceId&&sentIds.has(r.sourceId);
+  const scored=inRange.flatMap(item=>{
+    if (item.status==="planned"&&state.autoPlans&&calendarChangesPlan(query)) return [];
+    if (overlap(item)&&!oldest&&!latest&&!/哪天|几号/.test(query)) return [];
+    const lexical=[...words].filter(word=>item.title.toLowerCase().includes(word)).length;
+    const exact=matches.some(t=>item.tags.includes(t.id));
+    const imminent=item.status==="planned"&&item.date>=today&&item.date<=addCalendarDays(today,7);
+    if (!exact&&!lexical&&!imminent&&(!period||matches.length)) return [];
+    return [{item,score:lexical*3+Number(exact)*5+Number(!!item.important)+Number(imminent)}];
+  });
+  scored.sort((a,b)=>oldest?a.item.date.localeCompare(b.item.date):latest?b.item.date.localeCompare(a.item.date):b.score-a.score||b.item.date.localeCompare(a.item.date));
+  for(const {item} of scored){
+    if(add(item.date+(item.status==="planned"?"（已约定）":"")+" "+(overlap(item)?"（上文已提及）":item.title.slice(0,160)))) used.add(item.id);
+  }
+  const indexBudget=Math.floor(limit*.3);
+  let indexTokens=0;
+  for(const item of calendarIndex(records,state.showFirst)){
+    if(overlap(item)||used.has(item.id))continue;
+    const line="重要经历索引 "+item.date+" "+item.title.slice(0,36);
+    if(indexTokens+estimateTokens(line)<=indexBudget && add(line))indexTokens+=estimateTokens(line);
   }
   return lines.join("\n");
+}
+
+/** Avoid exposing one participant's private events or pending plans to the others. */
+export function sharedCalendar(members: {id:string;name:string}[], identityId:string|null|undefined,
+    source:"group"|"story"|"facing", input:string,date:string,jsonOutput=false) {
+  const targets=members.flatMap(({id,name})=>{
+    const scope={characterId:id,identityId};
+    const state=loadMemoryCalendar(scope);
+    if(!isSmart(state,source)) return [];
+    const rules=calendarRules(state,source).map(({id,name,rule})=>({id,name,rule}));
+    return rules.length ? [{scope,name,rules}]:[];
+  });
+  const prompt=targets.length && input.trim() ? [
+    "【记忆日历操作】基准日期 "+date+"。只记录本轮用户和明确参与者共同发生的事件或已确认的未来约定。旁观、转述、猜测不算，无法确定参与人则跳过。每项只写实际参与者的角色 id。",
+    JSON.stringify(targets.map(({scope,name,rules})=>({characterId:scope.characterId,name,rules}))),
+    jsonOutput?"可选在 JSON 顶层附 calendar_memory 数组。":"有匹配时仅在正文结尾附 <calendar_memory>JSON数组</calendar_memory>。",
+    '每项 {"participantIds":["角色id"],"tag":"该角色规则id","action":"record或plan","text":"一句话","date":"YYYY-MM-DD","evidence":"用户本轮原文片段"}。'+(source==="story"?"已发生事件也可引用本轮正文。":""),
+  ].join("\n"):"";
+  return {prompt, async write(id:string,actions:unknown,narrative=""){
+    if (!prompt || !Array.isArray(actions)) return;
+    for(const {scope} of targets){
+      const own=actions.filter(a=>Array.isArray(a?.participantIds)&&a.participantIds.includes(scope.characterId)&&["plan","record"].includes(a.action));
+      if(own.length) await applyCalendarReply(scope,source,id,input,date,own,undefined,narrative);
+    }
+  }};
 }

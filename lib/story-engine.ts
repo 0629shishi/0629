@@ -1,4 +1,4 @@
-import { applyCalendarReply, calendarDate, calendarStream, calendarWritePrompt, loadMemoryCalendar, splitCalendarReply } from "./memory-calendar";
+import { sharedCalendar, applyCalendarReply, calendarDate, calendarStream, calendarWritePrompt, loadMemoryCalendar, splitCalendarReply } from "./memory-calendar";
 import { loadShownImageDataUrl, STORY_REFERENCE_IMAGE_CONTEXT, formatStoryImageInput } from "./shown-image";
 import { loadCharacters } from "./character-storage";
 import {
@@ -294,12 +294,7 @@ export async function generateStoryCompletion(
   const userIdentity = sourceSession?.facingIdentity !== undefined ? sourceSession.facingIdentity : resolveUserIdentity(characterId, "story");
   const macroEngine = new MacroEngine(character.name, userIdentity?.name ?? "用户");
 
-  const calendarInput = [...history].reverse().find(message => message.role === "user");
-  const calendarScope = { characterId, identityId: userIdentity?.id };
-  const calendarDay = sourceSession?.storyDate || calendarDate(calendarInput?.createdAt ?? new Date().toISOString());
-  const calendarPrompt = calendarInput && !(options?.storyMemory?.independent ?? sourceSession?.independentStory)
-    ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "story", calendarInput.rawContent, calendarDay) : "";
-  if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt });
+  const {calendarInput,calendarScope,calendarDay,calendarPrompt,shared} = appendStoryCalendar(llmMessages,characterId,history,options);
 
   let rawOutput: string;
   if (options?.globalSettings?.streamingEnabled) {
@@ -333,7 +328,8 @@ export async function generateStoryCompletion(
   const calendarReply = splitCalendarReply(rawOutput);
   rawOutput = calendarReply.text;
   if (calendarPrompt && calendarInput && !calendarInput.id.startsWith("story_auto_") && calendarReply.actions.length && !options?.signal?.aborted) {
-    void applyCalendarReply(calendarScope, "story", calendarInput.id, calendarInput.rawContent, calendarDay, calendarReply.actions, undefined, stripStoryIllustrationBlock(rawOutput)).catch(console.warn);
+    if (shared) void shared.write(calendarInput.id,calendarReply.actions,stripStoryIllustrationBlock(rawOutput)).catch(console.warn);
+    else void applyCalendarReply(calendarScope, "story", calendarInput.id, calendarInput.rawContent, calendarDay, calendarReply.actions, undefined, stripStoryIllustrationBlock(rawOutput)).catch(console.warn);
   }
   const parsed = parseStoryResponse(stripStoryIllustrationBlock(rawOutput), regexes, {
     summaryTag,
@@ -387,9 +383,11 @@ async function buildStoryPromptMessages(
   const openingSnapshot = independent ? storyMemory?.openingRecentMemory ?? sourceSession?.openingRecentMemory : undefined;
   const openingText = openingSnapshot ? (await import("./opening-recent-memory")).openingRecentMemoryText(openingSnapshot, characterId) : "";
   const timeAware = globalSettings?.timeAware !== false;
-  const afterTimestamp = storyMemory?.inheritRecentMemory === false ? storyMemory.startedAt : undefined;
+  const main = sourceSession ? (sourceSession.branchId || "main")==="main" : !storyMemory?.startedAt;
+  const afterTimestamp = !main && (storyMemory?.inheritRecentMemory ?? sourceSession?.inheritRecentMemory)===false
+    ? storyMemory?.startedAt ?? sourceSession?.createdAt : undefined;
   const prepareContext = async (id: string, userName: string) => {
-    const timeline = await loadNativeTimelineAsync(id, { appId: "story", userName, afterTimestamp, timeAware, signal, excludeStorySessionId: sourceSession?.id, beforeStoryDate: sourceSession?.storyDate });
+    const timeline = await loadNativeTimelineAsync(id, { appId: "story", userName, afterTimestamp, timeAware, signal, excludeStorySessionId: sourceSession?.id, beforeStoryDate: main ? undefined : sourceSession?.storyDate });
     throwIfAborted(signal);
     return prepareShortTermContext(id, "story", { userName, history: historyMessages, afterTimestamp, timeAware, timeline, calendarIdentityId: userIdentity?.id ?? null });
   };
@@ -514,6 +512,21 @@ async function buildStoryPromptMessages(
   return messages;
 }
 
+function appendStoryCalendar(llmMessages:LLMMessage[],characterId:string,history:StoryMessage[],options?:Pick<StoryGenerationOptions,"participantIds"|"storyMemory">){
+  const sourceSession = loadStorySessions().find(item=>item.id === history[0]?.sessionId);
+  const userIdentity = sourceSession?.facingIdentity !== undefined ? sourceSession.facingIdentity : resolveUserIdentity(characterId, "story");
+  const calendarInput = [...history].reverse().find(message => message.role === "user");
+  const calendarScope = { characterId, identityId: userIdentity?.id };
+  const calendarDay = sourceSession?.storyDate || calendarDate(calendarInput?.createdAt ?? new Date().toISOString());
+  const ids=options?.participantIds??sourceSession?.participantIds??[characterId];
+  const enabled=calendarInput && !(options?.storyMemory?.independent??sourceSession?.independentStory);
+  const shared=enabled && ids.length>1 ? sharedCalendar(loadCharacters().filter(c=>ids.includes(c.id)),userIdentity?.id,"story",calendarInput.rawContent,calendarDay) : undefined;
+  const calendarPrompt = enabled ? shared?.prompt ?? calendarWritePrompt(loadMemoryCalendar(calendarScope), "story", calendarInput.rawContent, calendarDay) : "";
+  if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt, _debugMeta:{marker:"calendar_write"} });
+
+  return {calendarInput,calendarScope,calendarDay,calendarPrompt,shared};
+}
+
 export async function previewStoryPromptPayload(
   characterId: string,
   history: StoryMessage[],
@@ -545,6 +558,7 @@ export async function previewStoryPromptPayload(
   if (illustrationSettings) {
     llmMessages.push(...buildStoryIllustrationMessages(illustrationSettings, characterId, options?.participantIds));
   }
+  appendStoryCalendar(llmMessages,characterId,history,options);
   return {
     messages: previewMessagesForApi(apiConfig, preset, llmMessages),
     characterName: character.name,

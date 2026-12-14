@@ -1303,9 +1303,9 @@ export function loadStoryProjectionEntries(
     const participants = item.participantIds?.length ? item.participantIds : [item.characterId];
     if (!participants.includes(characterId) || item.id === options?.excludeSessionId) return false;
     if (options?.includeUnmemorized) return true;
-    if ((item.branchId || "main") === "main") return true;
     if (item.independentStory) return Boolean(item.includedInMemoryAt);
-    return item.inheritRecentMemory === true || Boolean(item.includedInMemoryAt);
+    // This flag controls reads at branch creation, not publication of its own events.
+    return true;
   });
   if (!sessions.length) return [];
   const sessionLabels = new Map(sessions.map(session => [session.id, session.title || session.branchName || ((session.branchId || "main") === "main" ? "主线" : "分线")]));

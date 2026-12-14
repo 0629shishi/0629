@@ -1414,7 +1414,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     activateStorySession(session);
   }
 
-  async function handleStoryBranchCreate(input: { name: string; storyDate?: string; inheritRecentMemory: boolean; independentStory: boolean; readOpeningRecentMemory?: boolean }) {
+  async function handleStoryBranchCreate(input: { name: string; inheritRecentMemory: boolean; independentStory: boolean; readOpeningRecentMemory?: boolean }) {
     if (!activeOwnerId || !activeCharacterId) return;
     const mainSession = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main") || currentSession || undefined;
     const session = await createStorySessionWithOpeningMemory(activeCharacterId, {
@@ -1423,7 +1423,6 @@ export function StoryApp({ onClose }: StoryAppProps) {
       participantIds: activeGroup?.characterIds || [activeCharacterId],
       branchId: `branch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       branchName: input.name,
-      storyDate: input.storyDate,
       inheritRecentMemory: input.inheritRecentMemory,
       independentStory: input.independentStory,
       readOpeningRecentMemory: input.readOpeningRecentMemory,
@@ -2987,7 +2986,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
           <section className="story-dialog story-quick-story-dialog" role="dialog" aria-modal="true" aria-label="快捷进入新剧情">
             <header><strong>快捷进入新剧情</strong><button type="button" disabled={quickStoryCreating} onClick={() => setQuickStoryOpen(false)}><XMarkIcon width={16} /></button></header>
             <p className="story-quick-story-question">是否结束当前剧情，快捷进入新剧情？</p>
-            <p className="story-settings-note">新分线会按当前时间自动命名，之后可在剧情目录中修改。</p>
+            <p className="story-settings-note">普通新剧情默认接入主线及先前分线的短期记忆。按当前时间命名，可在目录中改名。</p>
             <label className="story-settings-toggle-row">
               <span><strong>独立剧情分线</strong></span>
               <input type="checkbox" checked={quickStoryIndependent} disabled={quickStoryCreating} onChange={(event) => setQuickStoryIndependent(event.target.checked)} />

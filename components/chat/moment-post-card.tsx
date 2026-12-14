@@ -278,14 +278,14 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         setHasRef(latestHasRef);
         setHasUserRef(latestHasUserRef);
         const description = post.photoDescription?.trim() || "";
-        const noPeople = post.photoNoPeople === true || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(description));
+        const noPeople = momentsConfig.imageMode !== "legacy" && (post.photoNoPeople === true || isMomentEmptyScene(description));
         setPhotoPromptDraft(description);
         setPhotoNoPeopleDraft(noPeople);
         setPhotoUseReferenceDraft(!noPeople && latestHasRef && post.photoUseReferenceImage === true);
         setPhotoUseUserReferenceDraft(!noPeople && latestHasUserRef && post.photoNoPeople !== undefined && post.photoUseUserReferenceImage === true);
         setPhotoRetryError("");
         setShowPhotoPromptEditor(true);
-    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople]);
+    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople, momentsConfig.imageMode]);
     const handleRegeneratePhotoWithPrompt = useCallback(() => {
         const nextDescription = photoPromptDraft.trim();
         if (!nextDescription) {
@@ -478,9 +478,9 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 placeholder="输入图片提示词"
                                 disabled={photoRegenerating}
                             />
-                            <label className="chat-generated-image-prompt-check">
-                                <input type="checkbox" checked={photoNoPeopleDraft || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(photoPromptDraft))}
-                                    disabled={photoRegenerating || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(photoPromptDraft))}
+                            {momentsConfig.imageMode !== "legacy" && <label className="chat-generated-image-prompt-check">
+                                <input type="checkbox" checked={photoNoPeopleDraft || isMomentEmptyScene(photoPromptDraft)}
+                                    disabled={photoRegenerating || isMomentEmptyScene(photoPromptDraft)}
                                     onChange={event => {
                                         setPhotoNoPeopleDraft(event.target.checked);
                                         if (event.target.checked) {
@@ -489,7 +489,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                         }
                                     }}/>
                                 <span>无人空景</span>
-                            </label>
+                            </label>}
                             {hasRef ? (
                                 <label className="chat-generated-image-prompt-check">
                                     <input

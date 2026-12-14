@@ -1,0 +1,44 @@
+// Use isolated IndexedDB, real prompt builders and no model connection.
+const {assert,load,tick}=require('./helpers/component-test-env.cjs');
+async function main(){
+  await load('lib/kv-db.ts').hydrateKvDb();
+  await load('lib/settings-db.ts').hydrateSettingsDb();
+  await load('lib/chat-storage.ts').hydrateChatStorage();
+  const story=load('lib/story-storage.ts');
+  await story.hydrateStoryStorage();
+  const settings=load('lib/settings-storage.ts');
+  settings.saveApiConfigs([{id:'api',name:'test',provider:'openai',baseUrl:'https://test.invalid/v1',apiKey:'test',defaultModel:'mock'}]);
+  const binding=settings.loadBindingConfig();
+  binding.globalDefaults.apiConfigId='api';
+  settings.saveBindingConfig(binding);
+  const chars=['a','b'].map(id=>({id,name:'角色'+id,avatar:'',createdAt:'',updatedAt:''}));
+  load('lib/character-storage.ts').saveCharacters(chars);
+  const main=await story.createStorySessionWithOpeningMemory('a',{});
+  const branch=await story.createStorySessionWithOpeningMemory('a',{branchId:'b1',inheritRecentMemory:false});
+  const separate=await story.createStorySessionWithOpeningMemory('a',{branchId:'b2',independentStory:true});
+  const put=(sessionId,rawContent,role='assistant')=>story.pushStoryMessage({sessionId,role,rawContent,storySummary:rawContent});
+  put(branch.id,'去湖边写生');
+  put(separate.id,'去海岛露营');
+  put(main.id,'上次去了哪里','user');
+  await tick();
+  const engine=load('lib/story-engine.ts');
+  const preview=async (minChars,maxChars)=> JSON.stringify((await engine.previewStoryPromptPayload('a',story.loadStoryMessages(main.id),{settings:{minChars,maxChars}})).messages);
+  assert.match(await preview(1200,1500),/1200—1500/);
+  const next=await preview(1800,2000);
+  assert.match(next,/1800—2000/);
+  assert.match(next,/去湖边写生/);
+  assert.doesNotMatch(next,/1200—1500|去海岛露营/);
+  const facing=load('lib/facing-storage.ts');
+  const meeting=await facing.saveFacingMeetingStart(facing.createFacingMeeting('a',null,'main'),{sceneName:'客厅'});
+  const at=new Date().toISOString();
+  const saved=await facing.appendFacingTurn(meeting,{id:'u',role:'user',kind:'text',text:'有点冷',sceneName:'客厅',at});
+  const scope={characterId:'a',identityId:settings.resolveUserIdentity('a','facing')?.id};
+  const cal=load('lib/memory-calendar.ts');
+  await cal.setCalendarMode(scope,"smart");
+  const facingPreview=await load('lib/facing-engine.ts').previewFacingPromptPayload({character:chars[0],meeting:saved,settings:{memory:true},scene:'客厅',scenes:[],signal:new AbortController().signal});
+  assert.match(JSON.stringify(facingPreview.messages),/有点冷/);
+  assert.match(JSON.stringify(facingPreview.messages),/记忆日历操作/);
+  assert.equal(cal.loadMemoryCalendar(scope).records.length,0);
+  console.log("PASS branch read/write separation, story settings refresh, read-only facing prompt preview.");
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

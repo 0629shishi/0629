@@ -154,7 +154,7 @@ export async function retryMomentGeneratedPhoto(
     const description = (nextDescription ?? post.photoDescription)?.trim();
     if (!description) throw new Error("缺少图片描述，无法重新生成");
 
-    const emptyScene = (noPeople ?? post.photoNoPeople ?? false) || (loadMomentsConfig().imageMode !== "legacy" && isMomentEmptyScene(description));
+    const emptyScene = loadMomentsConfig().imageMode !== "legacy" && ((noPeople ?? post.photoNoPeople ?? false) || isMomentEmptyScene(description));
     const effectiveUseReference = !emptyScene && (useReferenceImage ?? post.photoUseReferenceImage === true);
     const effectiveUseUserReference = !emptyScene && (useUserReferenceImage ?? post.photoUseUserReferenceImage === true);
 

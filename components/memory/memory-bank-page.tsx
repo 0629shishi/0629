@@ -7,6 +7,7 @@ import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileTex
 import { ConfirmDialog } from "@/components/ui/modal";
 import { getMemoryEventSourceTag, MEMORY_SOURCE_TAG_ORDER, MemoryTimeline } from "./memory-timeline";
 import { Toggle } from "@/components/ui/form";
+import { loadChatScope, resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import type { MemoryEntry, MemoryConfig } from "@/lib/memory-types";
@@ -34,15 +35,17 @@ import { entriesForMemoryTab } from "@/lib/short-term-memory-repair";
 
 type MemoryView = "list" | "detail" | "settings";
 type MemoryTab = "short" | "shared" | "calendar" | "core" | "long";
-type MemoryBudgetKey = "shortTermTokenBudget" | "coreMemoryTokenBudget" | "longTermTokenBudget";
+type MemoryBudgetKey = "calendarTokenBudget" | "shortTermTokenBudget" | "coreMemoryTokenBudget" | "longTermTokenBudget";
 
 const MEMORY_TOKEN_BUDGET_MAX = 100000;
 const MEMORY_TOKEN_BUDGET_MIN: Record<MemoryBudgetKey, number> = {
+    calendarTokenBudget: 100,
     shortTermTokenBudget: 1000,
     coreMemoryTokenBudget: 100,
     longTermTokenBudget: 200,
 };
 const MEMORY_TOKEN_BUDGET_STEP: Record<MemoryBudgetKey, number> = {
+    calendarTokenBudget: 100,
     shortTermTokenBudget: 5000,
     coreMemoryTokenBudget: 1000,
     longTermTokenBudget: 1000,
@@ -231,6 +234,9 @@ export function MemoryBankPage({
     useEffect(() => { setRepairOpen(false); }, [view, selectedCharId, activeTab]);
     const query = useDeferredValue(search.trim().toLocaleLowerCase());
     const detailRequest = useRef(0);
+    const timelineRequest = useRef<AbortController | null>(null);
+    const [calendarTimeline,setCalendarTimeline] = useState<NativeTimelineEntry[]>([]);
+    const [calendarIdentity,setCalendarIdentity] = useState<string|null>(null);
     const matchesSearch = (text: string) => !query || text.toLocaleLowerCase().includes(query);
     const searchEvents = (events: NativeTimelineEntry[]) => events.filter(event => matchesSearch([
         event.content, getMemoryEventSourceTag(event), event.groupName, event.userNickname,
@@ -313,6 +319,9 @@ export function MemoryBankPage({
 
     // Load detail data when entering detail view
     const loadDetailData = useCallback(async (charId: string) => {
+        timelineRequest.current?.abort();
+        const control=new AbortController();
+        timelineRequest.current=control;
         const request = ++detailRequest.current;
         setLoading(true);
         setShortTermEvents([]);
@@ -332,13 +341,22 @@ export function MemoryBankPage({
             setCoreEntries([]);
             setLongTermEntries([]);
         }
-        const allTimeline = await loadNativeTimelineAsync(charId).catch(error => {
+        const allTimeline = await loadNativeTimelineAsync(charId,{signal:control.signal}).catch(error => {
+            if(control.signal.aborted) return [];
             console.error("[MemoryBank] Timeline load failed:", error);
             return [];
         });
         if (request !== detailRequest.current) return;
         // 搜索覆盖完整记录，仅在渲染匹配结果时限制卡片数。
         const timeline = allTimeline;
+        const account=loadChatScope().chatAccountId;
+        const identity=resolveChatAccountUserIdentity(account,charId,"chat")?.id??null;
+        setCalendarIdentity(identity);
+        setCalendarTimeline(timeline.filter(e=>{
+            if(e.sourceApp==="chat")return (e.chatAccountId??null)===account;
+            if(e.sourceApp==="facing")return (e.facingIdentityId??null)===identity;
+            return e.sourceApp==="story"||e.sourceApp==="map";
+        }));
         setCharacters(previous => previous.map(item => item.character.id === charId
             ? { ...item, shortTermCount: allTimeline.length } : item));
         setShortTermEvents(entriesForMemoryTab(timeline, "short"));
@@ -353,7 +371,7 @@ export function MemoryBankPage({
             setExpandedId(null);
             loadDetailData(selectedCharId);
         }
-        return () => { detailRequest.current++; };
+        return () => { timelineRequest.current?.abort(); detailRequest.current++; };
     }, [view, selectedCharId, loadDetailData]);
 
     // Reset editing prompt when leaving settings
@@ -788,7 +806,7 @@ export function MemoryBankPage({
                             />
                         )
                     ) : activeTab === "calendar" ? (
-                        <MemoryCalendar key={selectedChar.id} characterId={selectedChar.id} identityId={resolveUserIdentity(selectedChar.id, "chat")?.id} />
+                        <MemoryCalendar key={selectedChar.id} characterId={selectedChar.id} identityId={calendarIdentity} timeline={calendarTimeline} />
                     ) : activeTab === "core" ? (
                         renderMemoryEntries("core", coreEntries, "暂无核心记忆。长期记忆累计到设定条数后会自动提炼，也可以手动新增。")
                     ) : (
@@ -1219,6 +1237,10 @@ export function MemoryBankPage({
                         step={MEMORY_TOKEN_BUDGET_STEP.coreMemoryTokenBudget}
                         onChange={value => saveBudget("coreMemoryTokenBudget", value)}
                     />
+                    <MemorySettingsSliderItem icon={CalendarDays} color={BINDING_ACCENTS.memory}
+                        label="日历记忆" desc="重要经历索引和历史事件的独立预算，仅智能模式生效"
+                        value={config.calendarTokenBudget ?? 1000} min={100} max={10000} step={100}
+                        onChange={value => saveBudget("calendarTokenBudget", value)} />
                 </div>
 
                 {/* Summarization interval */}

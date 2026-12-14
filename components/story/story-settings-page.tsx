@@ -171,7 +171,7 @@ function CharLimitInput({ label, value, onCommit }: { label: string; value: numb
       setDraft(String(value));
       return;
     }
-    onCommit(Math.trunc(parsed));
+    if (value !== Math.trunc(parsed)) onCommit(Math.trunc(parsed));
     setDraft(String(Math.trunc(parsed)));
   };
   const outOfRange = value < 50 || value > 10000;
@@ -186,7 +186,11 @@ function CharLimitInput({ label, value, onCommit }: { label: string; value: numb
         value={draft}
         onFocus={() => setFocused(true)}
         onBlur={() => { setFocused(false); commitDraft(); }}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => {
+          const next = event.target.value;
+          setDraft(next);
+          if (/^\d+$/.test(next) && Number(next) >= 50 && Number(next) <= 10000) onCommit(Number(next));
+        }}
         onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
       />
       <small className="story-char-limit-hint" data-out={outOfRange ? "true" : undefined}>{outOfRange ? `已保存 ${value}，生成时按 50–10000 生效` : "范围 50–10000"}</small>

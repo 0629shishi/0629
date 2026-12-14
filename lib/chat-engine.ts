@@ -1862,6 +1862,17 @@ export function nativeChatToolCallToTextCall(call: LlmToolCall, bundle: NativeCh
  * Shared prompt builder — used by both generateChatCompletion and previewPromptPayload.
  * Single source of truth for chat prompt assembly.
  */
+function appendChatCalendar(llmMessages:LLMMessage[],session:ChatSession,history:ChatMessage[],characterId:string,identityId:string|undefined,options?:ChatPromptBuildOptions) {
+    const requestAppTags=mergeAppTags(options?.appTags,options?.promptProfile?.appTags,options?.appId??"chat");
+    const calendarInput = [...history].reverse().find(message => message.role === "user" && message.sessionId === session.id);
+    const calendarScope = { characterId: characterId, identityId };
+    const calendarDay = calendarDate(calendarInput?.createdAt ?? "", formatIsoDate(new Date()));
+    const calendarPrompt = !session.isGroup && (options?.appId ?? "chat") === "chat" && !requestAppTags?.includes("offline")
+        ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "chat", calendarInput?.content ?? "", calendarDay) : "";
+    if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt, _debugMeta:{marker:"calendar_write"} });
+    return {calendarInput,calendarScope,calendarDay,calendarPrompt};
+}
+
 export async function buildChatPromptMessages(
     session: ChatSession,
     history: ChatMessage[],
@@ -2744,12 +2755,7 @@ async function generateChatCompletionCore(
         }).catch(() => undefined);
     }
 
-    const calendarInput = [...history].reverse().find(message => message.role === "user" && message.sessionId === session.id);
-    const calendarScope = { characterId: character.id, identityId: userIdentity?.id };
-    const calendarDay = calendarDate(calendarInput?.createdAt ?? "", formatIsoDate(new Date()));
-    const calendarPrompt = !session.isGroup && (options?.appId ?? "chat") === "chat" && !requestAppTags?.includes("offline")
-        ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "chat", calendarInput?.content ?? "", calendarDay) : "";
-    if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt });
+    const {calendarInput,calendarScope,calendarDay,calendarPrompt} = appendChatCalendar(llmMessages, session, history, character.id, userIdentity?.id, options);
     const processCalendar = (raw: string) => {
         const reply = splitCalendarReply(raw);
         if (calendarPrompt && calendarInput && reply.actions.length) {
@@ -3140,7 +3146,8 @@ export async function previewPromptPayload(
     }
 
     // Use the SAME shared builder as generateChatCompletion
-    const { llmMessages, character, config, preset } = await buildChatPromptMessages(session, effectiveHistory, options);
+    const { llmMessages, character, config, preset, userIdentity } = await buildChatPromptMessages(session, effectiveHistory, options);
+    appendChatCalendar(llmMessages,session,effectiveHistory,character.id,userIdentity?.id,options);
 
     const apiMessages = previewMessagesForApi(config, preset, llmMessages);
 
@@ -3202,6 +3209,7 @@ export async function previewPromptRequestSnapshot(
     }
 
     const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, options);
+    appendChatCalendar(llmMessages,session,effectiveHistory,character.id,userIdentity?.id,options);
     const requestMessages = toLlmRequestMessages(llmMessages);
     const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
