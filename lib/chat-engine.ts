@@ -2064,8 +2064,8 @@ export async function buildChatPromptMessages(
             chineseThinking.length,
         ) });
     }
-    const avatarChangeIntent = !session.isGroup
-        ? findUserAvatarChangeIntent(historyForPrompt, session.id, character.id)
+    const avatarChangeIntent = !session.isGroup && !session.isBlacklisted && !isOfflineMode && resolvedAppId === "chat" && !promptProfile
+        ? findUserAvatarChangeIntent(history, session.id, character.id)
         : null;
     // 当前状态用一条直白提示兜底；具体拉黑/解除事件已写入私聊短期记忆。
     if (!session.isGroup && session.isBlacklisted) {
@@ -2097,11 +2097,11 @@ export async function buildChatPromptMessages(
         llmMessages.push({
             role: "system",
             content: [
-                "用户在本轮发送了图片，并表达或暗示希望你把它换成自己的头像。",
+                "用户发送过一张可用的图片，并表达或暗示希望你把它换成自己的头像。",
                 "请结合你的人设与关系自主决定是否更换，不要机械接受。",
                 "如果愿意采用，必须在本次自然回复的末尾输出且只输出一次控制标记：[接受头像推荐]。",
                 "如果不愿采用，必须在回复末尾输出：[拒绝头像推荐]。",
-                "控制标记不会展示给用户；不要解释标记，也不要把它写进代码块。",
+                "控制标记不会展示给用户；不要解释标记，也不要把它写进代码块。用自然语言表达选择，头像由应用保存。",
             ].join("\n"),
         });
     }
