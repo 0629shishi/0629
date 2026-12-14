@@ -14,7 +14,7 @@ export const IMAGE_RESTORE_DB = "AiPhoneImageRestoreDB";
 export const IMAGE_RESTORED_EVENT = "image-backup-restored";
 type ImageEntry = { hash: string; mimeType: string; size: number; bindings: ImageBinding[] };
 export type ImagePackage = { format: "ai-phone-image-backup"; version:1; createdAt:string; selection:ImageBackupSelection; images:ImageEntry[] };
-export type ImageScan = { count:number; bytes:number; missing:number; modules:Record<ImageBackupModule,number>; package:ImagePackage };
+export type ImageScan = { missingDetails:string[]; count:number; bytes:number; missing:number; modules:Record<ImageBackupModule,number>; package:ImagePackage };
 export type ImageImportResult = { restored:number; skipped:number; pending:number; errors:string[] };
 
 export async function loadBackupImage(ref: string, storage: ImageBinding["storage"] = "media"): Promise<Blob | null> {
@@ -46,7 +46,8 @@ export async function scanImageBackup(selection: ImageBackupSelection = DEFAULT_
   await collectStoryImageProducts();
   const candidates = await imageBackupCandidates(selection), refs = new Map<string,ImageCandidate[]>();
   for (const candidate of candidates) { const ref=candidate.lookupRef||candidate.originalRef,list = refs.get(ref) ?? []; list.push(candidate); refs.set(ref,list); }
-  const images = new Map<string,ImageEntry>(), modules = {facing:new Set<string>(),story:new Set<string>(),dwelling:new Set<string>(),chat:new Set<string>()};
+  const images = new Map<string,ImageEntry>(), modules = {favorites:new Set<string>(),facing:new Set<string>(),story:new Set<string>(),dwelling:new Set<string>(),chat:new Set<string>()};
+  const missingDetails:string[]=[];
   let missing=0,done=0,bytes=0;
   for (const [ref,bindings] of refs) {
     let blob:Blob|null=null,hash="";
@@ -54,7 +55,7 @@ export async function scanImageBackup(selection: ImageBackupSelection = DEFAULT_
       blob=await loadBackupImage(ref,bindings[0].storage);
       if(blob?.size&&blob.type.startsWith("image/"))hash=await sha256BlobHex(blob);
     }catch{ /* Missing originals are reported, not invented from descriptions. */ }
-    if(!blob?.size||!hash){missing++;progress?.(++done,refs.size);continue;}
+    if(!blob?.size||!hash){missing++;missingDetails.push(IMAGE_BACKUP_MODULES[bindings[0].module]+" · "+bindings[0].target.key);progress?.(++done,refs.size);continue;}
     const existing=images.get(hash),locations=bindings.map(({originalRef,lookupRef,...binding})=>binding);
     if(existing)existing.bindings.push(...locations);
     else {
@@ -65,7 +66,7 @@ export async function scanImageBackup(selection: ImageBackupSelection = DEFAULT_
     bindings.forEach(binding=>modules[binding.module].add(hash));
     progress?.(++done,refs.size);
   }
-  return { count:images.size,bytes,missing,modules:Object.fromEntries(Object.entries(modules).map(([key,value])=>[key,value.size])) as ImageScan["modules"],
+  return { count:images.size,bytes,missing,missingDetails,modules:Object.fromEntries(Object.entries(modules).map(([key,value])=>[key,value.size])) as ImageScan["modules"],
     package:{format:"ai-phone-image-backup",version:1,createdAt:new Date().toISOString(),selection,images:[...images.values()]} };
 }
 
@@ -75,7 +76,7 @@ export async function appendImagePackage(zip:JSZip, selection:ImageBackupSelecti
     if (written.has(entry.hash)) return;
     written.add(entry.hash); addedBytes+=blob.size; zip.file(`media/${entry.hash}.bin`,blob,{compression:"STORE"});
   },progress);
-  const json = JSON.stringify(scan.package);
+  const json = JSON.stringify({...scan.package,missing:scan.missingDetails});
   zip.file("image-manifest.json",new Blob([json],{type:"application/json"}));
   return {scan,addedBytes:addedBytes+new TextEncoder().encode(json).length};
 }
@@ -102,16 +103,17 @@ async function targetRow(binding:ImageBinding) {
     return await new Promise<any>((resolve,reject)=>{const request=db.transaction(target.store,"readonly").objectStore(target.store).get(target.key);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
   } finally{db.close();}
 }
-async function saveImageAtRef(entry:ImageEntry,blob:Blob,binding:ImageBinding):Promise<string> {
+async function saveImageAtRef(entry:ImageEntry,blob:Blob,binding:ImageBinding,overwrite=false):Promise<string> {
   if(binding.storage==="inline")return dataUrl(blob);
   if(binding.storage==="theme") {
-    const id=/^(?:https?:|data:|blob:|image-backup:)/.test(binding.ref)?`image_backup_${entry.hash}`:binding.ref.replace(/^(?:asset|theme-asset):\/\//,"");
+    const id=overwrite||/^(?:https?:|data:|blob:|image-backup:)/.test(binding.ref)?`image_backup_${entry.hash}`:binding.ref.replace(/^(?:asset|theme-asset):\/\//,"");
     await getThemeAssetDataUrl(id); // initialize the known asset store if this is a new device
     const encoded=await dataUrl(blob);
     await updateImageRecord("ai_phone_theme_db_v1","assets",id,current=>current?.dataUrl?.startsWith("data:image/")?current:{...current,id,type:current?.type||"facing_media",mimeType:entry.mimeType,dataUrl:encoded,updatedAt:binding.at||new Date().toISOString()});
     return binding.ref.startsWith("asset://")?`asset://${id}`:binding.ref.startsWith("theme-asset://")?`theme-asset://${id}`:id;
   }
-  const ref=entry.bindings.find(item=>item.storage==="media"&&item.ref.startsWith("media-store://"))?.ref||`media-store://image_backup_${entry.hash}`,id=ref.slice(14);
+  const keepKey=binding.ref.startsWith("media-store://") && (!overwrite || !(await loadMediaBlob(binding.ref))?.blob?.size);
+  const ref=(keepKey && binding.ref)||`media-store://image_backup_${entry.hash}`,id=ref.slice(14);
   await loadMediaBlob(ref); // initialize the media DB without ever replacing an existing picture
   await updateImageRecord("AiPhoneMediaCacheDB","entries",id,current=>current?.blob?.size?current:{id,blob,mimeType:entry.mimeType,mediaCategory:"image",createdAt:Date.parse(binding.at)||Date.now()});
   return ref;
@@ -124,22 +126,22 @@ async function updateImageCache(binding:ImageBinding,row:any) {
   if(binding.target.db==="AiPhoneDwellingDB") (await import("./dwelling-storage")).refreshDwellingImageRecord(row);
 }
 
-async function restoreEntry(entry:ImageEntry,blob:Blob) {
+async function restoreEntry(entry:ImageEntry,blob:Blob,overwrite=false) {
   const pending:ImageBinding[]=[];let restored=false,skipped=false;
   for(const binding of entry.bindings) {
     const before=await targetRow(binding), location=matchesGuard(before,binding)?imagePathParent(before,binding.path):null;
     if(!location){pending.push(binding);continue;}
     const previous=location.parent[location.key];
-    if(previous && previous!==binding.ref){skipped=true;continue;}
-    if(previous===binding.ref && !binding.inline && !/^(?:https?:|blob:|image-backup:)/.test(previous)) {
+    if(!overwrite && previous && previous!==binding.ref){skipped=true;continue;}
+    if(!overwrite && previous===binding.ref && !binding.inline && !/^(?:https?:|blob:|image-backup:)/.test(previous)) {
       const existing=await loadBackupImage(previous,binding.storage).catch(()=>null);
       if(existing?.size){skipped=true;continue;}
     }
-    const ref=await saveImageAtRef(entry,blob,binding);let applied=false;
+    const ref=await saveImageAtRef(entry,blob,binding,overwrite);let applied=false;
     const patch=(current:any)=>{
       const where=matchesGuard(current,binding)?imagePathParent(current,binding.path):null;
       if(!where)return undefined;
-      if(where.parent[where.key] && where.parent[where.key]!==binding.ref)return undefined;
+      if(where.parent[where.key]!==previous)return undefined;
       where.parent[where.key]=ref;
       if(where.parent.imageBackupRefs)delete where.parent.imageBackupRefs[where.key];
       applied=true;return current;
@@ -163,29 +165,32 @@ async function retainPending(entry:ImageEntry,blob:Blob) {
 export async function importImageBackup(blob:Blob):Promise<ImageImportResult> {
   const zip=await JSZip.loadAsync(blob);return importImagePackageZip(zip);
 }
-export async function importImagePackageZip(zip:JSZip, allowed?:Set<ImageBackupModule>):Promise<ImageImportResult> {
+export async function importImagePackageZip(zip:JSZip, allowed?:Set<ImageBackupModule>,overwrite=false,filter?:(b:ImageBinding)=>boolean):Promise<ImageImportResult> {
   const file=zip.file("image-manifest.json");if(!file)throw new Error("未找到图片专项备份，请选择图片专项文件或含图片专项的完整备份。");
   const manifest:unknown=JSON.parse(await file.async("string"));if(!validPackage(manifest))throw new Error("图片专项备份结构不正确，未导入。");
   const result:ImageImportResult={restored:0,skipped:0,pending:0,errors:[]};
   for(const original of manifest.images)try{
-    const entry = allowed ? { ...original, bindings:original.bindings.filter(binding=>allowed.has(binding.module)) } : original;
+    const entry = allowed ? { ...original, bindings:original.bindings.filter(binding=>allowed.has(binding.module)&&(!filter||filter(binding))) } : original;
     if(!entry.bindings.length)continue;
     const binary=zip.file(`media/${entry.hash}.bin`);if(!binary)throw new Error("缺少图片原文件");
     const image=(await binary.async("blob")).slice(0,entry.size,entry.mimeType);
     if(image.size!==entry.size||await sha256BlobHex(image)!==entry.hash)throw new Error("图片校验失败");
-    const outcome=await restoreEntry(entry,image);
+    const outcome=await restoreEntry(entry,image,overwrite);
     if(outcome.restored)result.restored++;else if(outcome.skipped)result.skipped++;
     if(outcome.pending.length){await retainPending({...entry,bindings:outcome.pending},image);if(!outcome.restored&&!outcome.skipped)result.pending++;}
   }catch(error){result.errors.push(error instanceof Error?error.message:"图片导入失败");}
   if(typeof window!=="undefined")window.dispatchEvent(new Event(IMAGE_RESTORED_EVENT));
   return result;
 }
-export async function retryPendingImageImports():Promise<ImageImportResult> {
+export async function retryPendingImageImports(filter?:(b:ImageBinding)=>boolean):Promise<ImageImportResult> {
   const result:ImageImportResult={restored:0,skipped:0,pending:0,errors:[]};
   for(const row of await readImageRecords(IMAGE_RESTORE_DB,"pending"))try{
     const saved=row.value as PendingImage;if(!validPackage({format:"ai-phone-image-backup",version:1,images:[saved.entry]})){result.errors.push("待补图片记录损坏，已跳过。");continue;}
     if(await sha256BlobHex(saved.blob)!==saved.hash){result.errors.push("待补图片校验失败");continue;}
-    const outcome=await restoreEntry(saved.entry,saved.blob);
+    const active=filter?saved.entry.bindings.filter(filter):saved.entry.bindings;
+    if(!active.length)continue;
+    const outcome=await restoreEntry({...saved.entry,bindings:active},saved.blob);
+    if(filter)outcome.pending.push(...saved.entry.bindings.filter(b=>!filter(b)));
     await updateImageRecord(IMAGE_RESTORE_DB,"pending",saved.hash,()=>outcome.pending.length?{...saved,entry:{...saved.entry,bindings:outcome.pending}}:null,true);
     if(outcome.restored)result.restored++;else if(outcome.skipped)result.skipped++;else result.pending++;
   }catch(error){result.errors.push(error instanceof Error?error.message:"自动补图失败");}

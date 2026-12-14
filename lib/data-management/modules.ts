@@ -260,6 +260,8 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
         keys: [
           "ai_phone_calendar_plans_v1",
           "ai_phone_calendar_config_v1",
+          "ai_phone_occasions_v1",
+          "ai_phone_occasion_runs_v1",
           "ai_phone_diary_entries_v1",
           "ai_phone_personal_notes_v1",
           "ai_phone_personal_note_reactions_v1",

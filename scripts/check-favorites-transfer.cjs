@@ -98,6 +98,14 @@ async function main() {
     throw new Error(`Unexpected network: ${url}`);
   };
 
+  const images=require(path.join(root,"lib/image-backup.ts"));
+  const av=require(path.join(root,"lib/av-backup.ts"));
+  const scanned=await images.scanImageBackup({modules:["favorites"],chat:false,moments:false});
+  assert.equal(scanned.modules.favorites,1);
+  assert.equal(scanned.missing,0);
+  const clips=await av.scanAv({sources:["favorites"]});
+  assert.equal(clips.count,2);
+  assert.equal(clips.missing.length,0);
   const all = await backup.createBackupBlob(["favorites"]);
   assert.equal(all.manifest.totalRecords, items.length);
   assert.deepEqual(all.manifest.modules.map(module => module.id), ["favorites"]);
@@ -165,7 +173,9 @@ async function main() {
 
   const missing = item("missing", "甲", { mediaType: "audio", mediaUrl: audioRef });
   await write("AiPhoneFavoritesDB", "items", [missing], true);
-  await assert.rejects(backup.createBackupBlob(["favorites"]), /已停止导出/);
+  const incomplete=await backup.createBackupBlob(["favorites"]);
+  assert.equal(incomplete.manifest.totalRecords,1);
+  assert.ok(incomplete.warnings.some(w=>w.includes("收藏媒体缺失")));
   const light = await backup.createBackupBlob(["favorites"], { excludeMedia: true });
   assert.equal(light.manifest.mediaExcluded, true);
   // Excluding favorites must not touch their broken refs or pull their database in via social.

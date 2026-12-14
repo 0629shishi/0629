@@ -3,10 +3,10 @@ import { IMAGE_PRODUCTS_KEY } from "./generated-image-products";
 import { FACING_ASSETS_KEY, FACING_MEETING_PREFIX } from "./facing-storage";
 import { iterateImageRecords } from "./image-backup-records";
 
-export const IMAGE_BACKUP_MODULES = { facing: "面对面成品", story: "剧情成品", dwelling: "栖所生成图", chat: "聊天与朋友圈" } as const;
+export const IMAGE_BACKUP_MODULES = { facing: "面对面成品", story: "剧情成品", dwelling: "栖所生成图", favorites: "收藏图片", chat: "聊天与朋友圈" } as const;
 export type ImageBackupModule = keyof typeof IMAGE_BACKUP_MODULES;
 export type ImageBackupSelection = { modules: ImageBackupModule[]; chat: boolean; moments: boolean; days?: 3 | 7 | 15 };
-export const DEFAULT_IMAGE_SELECTION: ImageBackupSelection = { modules: ["facing","story","dwelling","chat"], chat:true, moments:true };
+export const DEFAULT_IMAGE_SELECTION: ImageBackupSelection = { modules: ["facing","story","dwelling","chat","favorites"], chat:true, moments:true };
 export type ImagePath = Array<string | { id: string }>;
 export type ImageTarget = { type: "idb"; db: string; store: string; key: string } | { type: "kv"; key: string };
 export type ImageBinding = { module: ImageBackupModule; target: ImageTarget; path: ImagePath; ref: string;
@@ -68,6 +68,18 @@ export async function imageBackupCandidates(selection: ImageBackupSelection = DE
     const guard=Object.fromEntries(["authorId","userIdentityId","chatAccountId"].filter(key=>typeof post[key]==="string").map(key=>[key,post[key]]));
     add("chat",{type:"idb",db:"AiPhoneMomentsDB",store:"posts",key:String(row.key)},["photoUrl"],imageRefAt(post,["photoUrl"]),at, post.photoUrl?.startsWith("asset://")?"theme":"media",guard);
   }
+  if (selected.has("favorites")) for await (const {key,value} of iterateImageRecords("AiPhoneFavoritesDB","items")) {
+    const target: ImageTarget = {type:"idb",db:"AiPhoneFavoritesDB",store:"items",key:String(key)};
+    for (const entry of value.entries ?? []) {
+      if (!entry.id || !(entry.mediaType==="image" || entry.mediaData?.fileType==="image" || entry.mediaType==="moment_share")) continue;
+      const path:ImagePath=["entries",{id:entry.id}], guard={scopeKey:value.scopeKey};
+      const original=imageRefAt(entry,["mediaData","imageGenerationMediaRef"]);
+      const before=found.length;
+      add("favorites",target,[...path,"mediaUrl"],imageRefAt(entry,["mediaUrl"]) || original,entry.createdAt,"media",guard);
+      if(found.length>before&&typeof original==="string"&&original.startsWith("media-store://"))found.at(-1)!.lookupRef=original;
+      add("favorites",target,[...path,"mediaData","imageGenerationMediaRef"],original,entry.createdAt,"media",guard);
+    }
+  }
   // Pending images are still user data, even before their parent messages are restored.
   for await (const row of iterateImageRecords("AiPhoneImageRestoreDB","pending")) {
     const entry=row.value.entry;if(!Array.isArray(entry?.bindings)||!row.value.blob?.size)continue;
@@ -100,6 +112,8 @@ export function validImageBinding(value: any): value is ImageBinding {
       || target.key===IMAGE_PRODUCTS_KEY&&["story","dwelling"].includes(value.module)&&last==="mediaRef");
   if(target?.type!=="idb"||typeof target.key!=="string")return false;
   const source=target.db+"/"+target.store;
+  if(source==="AiPhoneFavoritesDB/items")return value.module==="favorites" && path[0]==="entries" && typeof path[1]==="object" &&
+    (path.length===3 && last==="mediaUrl" || path.length===4 && path[2]==="mediaData" && last==="imageGenerationMediaRef");
   if(source==="AiPhoneStoryDB/messages")return value.module==="story"&&(path.length===2&&path[0]==="illustration"&&last==="mediaRef"||path.length===4&&path[0]==="replyVersions"&&typeof path[1]==="object"&&path[2]==="illustration"&&last==="mediaRef");
   if(source==="AiPhoneChatDB/messages")return value.module==="chat"&&(path.length===1&&last==="mediaUrl"||path.length===2&&path[0]==="mediaData"&&last==="imageGenerationMediaRef");
   if(source==="AiPhoneMomentsDB/posts")return value.module==="chat"&&path.length===1&&last==="photoUrl";

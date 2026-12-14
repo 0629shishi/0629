@@ -6,6 +6,7 @@ import { ArrowRight } from "lucide-react";
 import { AccountGate } from "@/components/auth/account-gate";
 import { CloudBackupScheduler } from "@/components/cloud-backup-scheduler";
 import { RealityBridgeScheduler } from "@/components/reality-bridge-scheduler";
+import { OccasionScheduler } from "./occasion-scheduler";
 import { MediaMaintenanceScheduler } from "@/components/media-maintenance-scheduler";
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
@@ -334,6 +335,7 @@ export function MainApp() {
             <CloudBackupScheduler />
             <RealityBridgeScheduler />
             <MediaMaintenanceScheduler />
+            <OccasionScheduler />
           </MusicProvider>
         </main>
       )}

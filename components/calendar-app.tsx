@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { OccasionPanel } from "./calendar/occasions";
+import { occasions,occurs,festivals,countdown } from "@/lib/calendar-occasions";
+import {loadChatScope, resolveChatAccountUserIdentity} from "@/lib/chat-scope-storage";
 import { Bot, Check, ChevronLeft, HeartPulse, Plus, Trash2, Wand2, X } from "lucide-react";
 import { Avatar } from "./ui/primitives";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
@@ -199,8 +202,28 @@ export function PhoneCalendarApp({
   );
   const weekStart = useMemo(() => getWeekStartIso(parseIsoDate(selectedDate)), [selectedDate]);
 
+  const [filter,setFilter]=useState("全部"),[showDates,setShowDates]=useState(false);
+  const [revision,refresh]=useState(0);
+  useEffect(()=>{
+    const update=()=>refresh(n=>n+1);
+    window.addEventListener("memory-calendar-changed",update);
+    return ()=>window.removeEventListener("memory-calendar-changed",update);
+  },[]);
+  const charId=selectedOwner?.ownerType==="character"?selectedOwner.ownerId:"";
+  const scope={characterId:charId,identityId:resolveChatAccountUserIdentity(loadChatScope().chatAccountId,charId||undefined)?.id};
+  const dates=useMemo(()=>occasions(scope),[charId,scope.identityId,revision]);
+  const show=(name:string)=>filter==="全部"||filter===name;
+  const labels=(day:string,detail=false)=>[
+    ...dates.filter(o=>show(o.kind)&&occurs(o,day)).map(o=>o.title+(detail?" · "+countdown(o,todayIso):"")),
+    ...(show("节日")?festivals(day):[])
+  ];
+  const controls=<div className="occasion-row">
+    <button onClick={()=>setShowDates(true)}>＋ 特别日子</button>
+    {["全部","日程","约定","节日","纪念日","生日","经期"].map(name=><button key={name} aria-pressed={filter===name} onClick={()=>setFilter(name)}>{name}</button>)}
+  </div>;
   const itemsByDate = useMemo(() => {
     const map = new Map<string, CalendarScheduleItem[]>();
+    if(filter!=="全部"&&filter!=="日程")return map;
     for (const plan of ownerPlans) {
       for (const item of plan.items) {
         const list = map.get(item.date) || [];
@@ -212,7 +235,7 @@ export function PhoneCalendarApp({
       list.sort((a, b) => a.startTime.localeCompare(b.startTime));
     }
     return map;
-  }, [ownerPlans]);
+  }, [ownerPlans,filter]);
 
   // 经期标注：覆盖月历页 ±1 年范围
   const cycleMap = useMemo(() => {
@@ -529,8 +552,8 @@ export function PhoneCalendarApp({
           <CalendarMonthPage
             todayIso={todayIso}
             itemsByDate={itemsByDate}
-            cycleMap={cycleMap}
-            ownerStrip={ownerStrip}
+            cycleMap={show("经期")?cycleMap:null}
+            ownerStrip={<>{ownerStrip}{controls}</>} labels={labels}
             onPickDay={openDetail}
             onClose={onClose}
             onOpenTheme={() => setShowThemePanel(true)}
@@ -541,8 +564,8 @@ export function PhoneCalendarApp({
             initialDate={selectedDate}
             todayIso={todayIso}
             itemsByDate={itemsByDate}
-            cycleMap={cycleMap}
-            cyclePanel={cyclePanel}
+            cycleMap={show("经期")?cycleMap:null}
+            cyclePanel={<>{controls}{labels(selectedDate,true).length>0&&<div className="occasion-row"><button onClick={()=>setShowDates(true)}>{labels(selectedDate,true).join(" / ")}</button></div>}{show("经期")?cyclePanel:null}</>}
             daysPerPage={config.daysPerPage}
             onOpenDaysPicker={() => setShowDaysPanel(true)}
             onOpenCycleSettings={selectedOwner?.ownerType === "user" ? openMenstrualSettings : null}
@@ -552,6 +575,7 @@ export function PhoneCalendarApp({
           />
         )}
 
+        {showDates&&<OccasionPanel scope={scope} owner={selectedOwner?.name||"我"} selected={selectedDate} today={todayIso} items={dates} close={()=>setShowDates(false)}/>}
         {fabMenuOpen ? <div className="calendar-fab-backdrop" onClick={() => setFabMenuOpen(false)} /> : null}
         <div className="calendar-fab-stack">
           {fabMenuOpen && selectedOwner?.ownerType === "character" ? (

@@ -1,3 +1,4 @@
+import {scanAv,stripAv,restoreAv,type AvSelection} from "../av-backup";
 import JSZip from "jszip";
 import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
@@ -157,6 +158,8 @@ export type BackupOptions = {
   /** Local image bytes can be exported separately; all image references stay in the ordinary data. */
   separateContentImages?: boolean;
   imagePackage?: ImageBackupSelection;
+  avPackage?:AvSelection;
+  separateAv?:boolean;
   contentImagePlan?: ContentImagePlan;
   /** Standalone favorites export: all categories and account scopes for this entity. */
   favoriteEntity?: FavoriteExportEntity;
@@ -250,10 +253,12 @@ export async function buildSingleSourcePayload(
     ? Date.now() - options.dynamicImageDays * 24 * 60 * 60 * 1000
     : undefined;
   const favoriteSource = source.type === "indexeddb" && source.dbName === "AiPhoneFavoritesDB";
-  const favoriteTransform = favoriteSource ? createFavoriteExportTransform(options.favoriteEntity, stripping, moduleCollector) : undefined;
+  const missing:string[]=[];
+  const favoriteTransform = favoriteSource && !options.separateContentImages ? createFavoriteExportTransform(options.favoriteEntity, stripping, moduleCollector,missing) : undefined;
   let sourcePayload = await exportSource(source, moduleCollector, stripping, imageCutoffMs,
     async (value, storeName) => {
       const prepared = options.contentImagePlan && source.type === "indexeddb" ? prepareContentImageRecord(options.contentImagePlan,source.dbName,storeName,value) : value;
+      if(options.separateAv && source.type==="indexeddb")return stripAv(source.dbName,storeName,prepared);
       return favoriteTransform ? favoriteTransform(prepared,storeName) : prepared;
     },(value,storeName)=>source.type==="indexeddb"&&keepResidentImage(options.contentImagePlan,source.dbName,storeName,value));
   if (options.contentImagePlan) sourcePayload = prepareContentImageKv(options.contentImagePlan,sourcePayload);
@@ -263,7 +268,7 @@ export async function buildSingleSourcePayload(
   const warnings = sourcePayload.type === "indexeddb" && sourcePayload.error
     ? [`「${dataModule.label}」${sourcePayload.error}`]
     : [];
-  return { payload, records, warnings };
+  return { payload, records, warnings:[...warnings,...missing] };
 }
 
 export async function buildBackupEnvelope(moduleIds?: DataModuleId[], options: BackupOptions = {}): Promise<BackupEnvelope> {
@@ -418,6 +423,11 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
     }
   }
 
+  if(options.avPackage){
+    const scan=await scanAv(options.avPackage,zip,writtenMedia);
+    totalBytes+=scan.addedBytes;
+    if(scan.missing.length)warnings.push("音视频缺失 "+scan.missing.length+" 处："+scan.missing.slice(0,3).join("、"));
+  }
   if (options.imagePackage) {
     const {appendImagePackage} = await import("../image-backup");
     const extra = await appendImagePackage(zip,options.imagePackage,writtenMedia);
@@ -432,6 +442,7 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
     modules: manifestModules,
     totalBytes,
     totalRecords,
+    ...(options.avPackage ? {avPackage:true}:{}),
     ...(options.imagePackage ? { imagePackage: true } : {}),
     ...(options.excludeMedia ? { mediaExcluded: true } : {}),
     ...(!options.excludeMedia && options.dynamicImageDays ? { dynamicImageDays: options.dynamicImageDays } : {}),
@@ -514,8 +525,36 @@ export async function readBackupBlob(blob: Blob): Promise<BackupEnvelope> {
 export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
-  if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
-  return parseManifestFile(manifestFile);
+  const manifest=manifestFile?await parseManifestFile(manifestFile):null;
+  const av=zip.file("av-manifest.json"),images=zip.file("image-manifest.json");
+  if(!av&&!images){
+    if(!manifest)throw Error("未识别的备份文件");
+    return manifest;
+  }
+  const ids=new Set<DataModuleId>();
+  let createdAt=manifest?.createdAt;
+  if(av){
+    const data=JSON.parse(await av.async("string"));
+    if(data.format!=="float-av"||data.version!==1||!Array.isArray(data.entries))throw Error("音视频专项格式无效");
+    createdAt??=data.createdAt;
+    for(const e of data.entries)for(const b of e.bindings)ids.add(b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat");
+  }
+  if(images){
+    const data=JSON.parse(await images.async("string"));
+    if(data.format!=="ai-phone-image-backup"||data.version!==1||!Array.isArray(data.images))throw Error("图片专项格式无效");
+    createdAt??=data.createdAt;
+    for(const e of data.images)for(const b of e.bindings)ids.add(imageModule(b));
+  }
+  const modules=[...manifest?.modules??[]];
+  for(const m of DATA_MODULES)if(ids.has(m.id)&&!modules.some(x=>x.id===m.id))modules.push({id:m.id,label:m.label+"（仅媒体）",records:0,bytes:0});
+  return {...manifest,format:"ai-phone-backup",version:manifest?.version??2,origin:manifest?.origin??"special",modules,
+    createdAt:createdAt||new Date().toISOString(),totalRecords:manifest?.totalRecords??0,totalBytes:blob.size,imagePackage:!!images,avPackage:!!av};
+}
+
+function imageModule(b:import("../image-backup-sources").ImageBinding):DataModuleId{
+  if(b.module==="favorites")return "favorites";
+  if(b.module!=="chat")return "creative";
+  return b.target.type==="idb"&&b.target.db==="AiPhoneMomentsDB"?"social":"chat";
 }
 
 export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}): Promise<void> {
@@ -531,8 +570,8 @@ export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, o
 export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
-  if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
-  await parseManifestFile(manifestFile);
+  if (manifestFile) await parseManifestFile(manifestFile);
+  else await readBackupManifest(blob);
 
   const selected = moduleIds && moduleIds.length > 0 ? new Set(moduleIds) : null;
   const total: ImportResult = { added: 0, skipped: 0, overwritten: 0, errors: [] };
@@ -542,11 +581,11 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
   const invalidMedia = new Set<string>();
   const resolver: MediaResolver = async (ref) => {
     const file = zip.file(`media/${ref}.bin`);
-    if (!file) { invalidMedia.add(ref); return null; }
+    if (!file) { invalidMedia.add(ref); throw Error("媒体文件缺失，保留原记录"); }
     const media = await file.async("blob");
     if (await sha256BlobHex(media) !== ref) {
       invalidMedia.add(ref);
-      return null;
+      throw Error("媒体校验失败，保留原记录");
     }
     return media;
   };
@@ -554,7 +593,7 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
   // Process modules one at a time — never hold every module's parsed JSON at once
   // (the all-at-once parse of base64-laden modules is what OOM-crashed mobile WebKit).
   const fileNames = Object.keys(zip.files).filter((name) => name.startsWith("modules/") && name.endsWith(".json"));
-  for (const fileName of fileNames) {
+  for (const fileName of manifestFile ? fileNames : []) {
     const file = zip.file(fileName);
     if (!file) continue;
     let modulePayload: ModulePayload;
@@ -582,7 +621,7 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
         if (!media) throw new Error("收藏媒体缺失或损坏，未写入该条收藏");
         return media;
       } : resolver;
-      const result = await importSource(sourcePayload, Boolean(options.overwrite), sourceResolver);
+      const result = await importSource(sourcePayload, Boolean(options.overwrite), sourceResolver,undefined,true);
       total.added += result.added;
       total.skipped += result.skipped;
       total.overwritten += result.overwritten;
@@ -594,16 +633,22 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
     total.errors.push(`${invalidMedia.size} 个媒体对象缺失或损坏，部分图片/文件可能丢失`);
   }
 
+  const av=await restoreAv(zip,selected,options.overwrite);
+  if(av.pending||av.restored||av.skipped||av.errors.length||zip.file("av-manifest.json"))total.av=av;
+  total.errors.push(...av.errors);
   const images = await import("../image-backup");
+  const acceptsImage=(b:import("../image-backup-sources").ImageBinding)=>!selected||selected.has(imageModule(b));
   if (zip.file("image-manifest.json")) {
     const allowed = selected ? new Set<import("../image-backup-sources").ImageBackupModule>([
+      ...(selected.has("favorites") ? ["favorites"] as const : []),
       ...(selected.has("creative") ? ["story","facing","dwelling"] as const : []),
       ...(selected.has("chat") || selected.has("social") ? ["chat"] as const : []),
     ]) : undefined;
-    total.images = await images.importImagePackageZip(zip,allowed);
+    total.images = await images.importImagePackageZip(zip,allowed,options.overwrite,acceptsImage);
     total.errors.push(...total.images.errors);
   }
-  const pending = await images.retryPendingImageImports();
+  if(!manifestFile)return total;
+  const pending = await images.retryPendingImageImports(acceptsImage);
   if(pending.restored || pending.pending || pending.errors.length) {
     total.images = {restored:(total.images?.restored??0)+pending.restored,skipped:(total.images?.skipped??0)+pending.skipped,pending:pending.pending,errors:[...(total.images?.errors??[]),...pending.errors]};
     total.errors.push(...pending.errors);

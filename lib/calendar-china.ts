@@ -50,6 +50,7 @@ export function getChinaCalendarMark(iso: string) {
   const days = termDays[year];
   const solarTerm = days?.[first] === day ? terms[first] : days?.[first + 1] === day ? terms[first + 1] : undefined;
   return {
+    solarTerm,
     badge: holiday ? "休" : work ? "班" : undefined,
     label: solarTerm || (holiday === "国庆节、中秋节" ? (day === 6 ? "中秋节" : "国庆节") : holiday),
     description: [holiday && `${holiday}放假`, work && "调休补班", solarTerm].filter(Boolean).join(" · "),

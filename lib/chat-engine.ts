@@ -1,5 +1,6 @@
 // lib/chat-engine.ts
 
+import { awareness } from "./calendar-occasions";
 import { applyCalendarReply, calendarDate, calendarStream, calendarWritePrompt, loadMemoryCalendar, splitCalendarReply } from "./memory-calendar";
 import { createSseJsonParser } from "./sse-json";
 import { maybeAppendShortcutCapability } from "./offline-shortcut-capability";
@@ -1869,6 +1870,8 @@ function appendChatCalendar(llmMessages:LLMMessage[],session:ChatSession,history
     const calendarDay = calendarDate(calendarInput?.createdAt ?? "", formatIsoDate(new Date()));
     const calendarPrompt = !session.isGroup && (options?.appId ?? "chat") === "chat" && !requestAppTags?.includes("offline")
         ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "chat", calendarInput?.content ?? "", calendarDay) : "";
+    const holiday=!session.isGroup&&(options?.appId??"chat")==="chat"&&awareness(calendarScope,formatIsoDate(new Date()));
+    if(holiday)llmMessages.push({role:"system",content:holiday,_debugMeta:{marker:"calendar_occasion"}});
     if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt, _debugMeta:{marker:"calendar_write"} });
     return {calendarInput,calendarScope,calendarDay,calendarPrompt};
 }

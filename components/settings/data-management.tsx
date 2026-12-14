@@ -24,6 +24,8 @@ import {
   UsersRound,
   type LucideIcon,
 } from "lucide-react";
+import {AvBackupPanel} from "./av-backup-panel";
+import {allAv} from "@/lib/av-backup";
 import { ImageBackupPanel } from "./image-backup-panel";
 import { DEFAULT_IMAGE_SELECTION, type ImageBackupSelection } from "@/lib/image-backup";
 import { DATA_MODULES, getLightModuleIds } from "@/lib/data-management/modules";
@@ -286,6 +288,7 @@ function buildRestartMessage(summary: string): string {
 export function DataManagement({ onNotice }: DataManagementProps) {
   const [snapshot, setSnapshot] = useState<DataSnapshot | null>(null);
   const [selectedExportModules, setSelectedExportModules] = useState<DataModuleId[]>(ALL_MODULE_IDS);
+  const [av,setAv]=useState(allAv),[attachAv,setAttachAv]=useState(false);
   const [imageSelection, setImageSelection] = useState<ImageBackupSelection>(DEFAULT_IMAGE_SELECTION);
   const [attachImages, setAttachImages] = useState(false);
   const [selectedImportModules, setSelectedImportModules] = useState<DataModuleId[]>([]);
@@ -418,7 +421,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     () => pendingImport?.manifest.modules.map((module) => ({
       id: module.id,
       label: module.label,
-      meta: `${module.records} 项 · ${formatBytes(module.bytes)}`,
+      meta: pendingImport.manifest.origin==="special"?"自动匹配":`${module.records} 项 · ${formatBytes(module.bytes)}`,
     })) ?? [],
     [pendingImport],
   );
@@ -463,7 +466,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const executeExport = (moduleIds: DataModuleId[], images?: ImageBackupSelection) => runAction("导出中", async () => {
     // 本地文件带上云服务连接信息：恢复后云备份直接是通的，不用再走一遍部署
     const { blob, manifest, warnings } = await createBackupBlob(moduleIds, {
-      excludeMedia: cloudConfig.excludeMedia,
+      separateAv:true, avPackage:attachAv?av:undefined,
       separateContentImages: true,
       imagePackage: images,
       includeCloudCredentials: true,
@@ -522,12 +525,12 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const executeImport = (moduleIds: DataModuleId[], overwrite = false) => runAction("导入中", async () => {
     if (!pendingImport) return "请先选择备份文件。";
     const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, { overwrite });
-    const importedCount = result.added + result.overwritten;
+    const importedCount = result.added + result.overwritten + (result.av?.restored||0) + (result.images?.restored||0);
     if (importedCount === 0 && result.errors.length > 0) {
       throw new Error(`导入失败：${result.errors[0]}`);
     }
     setPendingImport(null);
-    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${result.images ? `；已补回 ${result.images.restored} 张图片，${result.images.pending} 张待匹配` : ""}`;
+    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${result.av ? `；音视频补回 ${result.av.restored}，待匹配 ${result.av.pending}，跳过 ${result.av.skipped}` : ""}${result.images ? `；已补回 ${result.images.restored} 张图片，${result.images.pending} 张待匹配` : ""}`;
     const errorNote = result.errors.length > 0
       ? `，错误 ${result.errors.length} 个${result.errors[0] ? `\n首个错误：${result.errors[0]}` : ""}`
       : "";
@@ -761,13 +764,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         <div className="menu-group">
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
-              <span className="menu-label">本地常规备份·精简多媒体</span>
-              <span className="menu-desc">沿用原有常规多媒体导出设置；头像、主题、图标、壁纸等常驻资源保留。四个图片模块由下方图片专项设置控制，云端备份不受这里影响。</span>
+              <span className="menu-label">本地备份与统一导入</span>
+              <span className="menu-desc">常规包保留记录、头像、美化及记忆日历。图片与音视频可独立保存或随包导出。下方导入自动识别，先导入专项时未匹配文件暂存，导入基础数据后重试。云端设置不变。</span>
             </div>
-            <span className="menu-right">
-              <Toggle checked={cloudConfig.excludeMedia} onChange={(checked) => updateCloud({ excludeMedia: checked })} />
-            </span>
           </div>
+          <AvBackupPanel value={av} change={setAv} attached={attachAv} attach={setAttachAv} busy={!!busy} onBusy={b=>setBusy(b?"音视频处理中":null)}/>
           <ImageBackupPanel selection={imageSelection} onChange={setImageSelection} attached={attachImages} onAttach={setAttachImages} disabled={Boolean(busy)} onBusy={active=>setBusy(active?"图片处理中":null)}/>
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
@@ -1025,7 +1026,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
                 {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.manifest.totalBytes)}
-                {pendingExport.manifest.imagePackage ? " · 含图片专项" : pendingExport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
+                {pendingExport.manifest.avPackage && " · 含音视频专项"}{pendingExport.manifest.imagePackage ? " · 含图片专项" : pendingExport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
                 {pendingExport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingExport.manifest.dynamicImageDays}天` : ""}
               </p>
               <p className="menu-desc">
@@ -1057,7 +1058,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
                 {formatTime(pendingImport.manifest.createdAt)} · {formatBytes(pendingImport.manifest.totalBytes)}
-                {pendingImport.manifest.imagePackage ? " · 含图片专项，自动补图" : pendingImport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
+                {pendingImport.manifest.avPackage && " · 含音视频专项"}{pendingImport.manifest.imagePackage ? " · 含图片专项，自动补图" : pendingImport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
                 {pendingImport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingImport.manifest.dynamicImageDays}天` : ""}
               </p>
               <div className="data-inline-actions" style={{ marginBottom: 10 }}>
@@ -1142,11 +1143,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           }
           message={
             confirmRequest.type === "export"
-              ? `将导出以下模块：${confirmRequest.labels}。头像和主题等常驻资源完整保留；语音、视频按原有常规设置。${confirmRequest.images ? "同时扫描并加入所选图片专项，文件会增大。" : "内容图片由图片专项单独导出。"}是否继续？`
+              ? `将导出以下模块：${confirmRequest.labels}。头像和主题等常驻资源完整保留；${attachAv?"含所选音视频专项。":"音视频请单独导出。"}${confirmRequest.images ? "同时扫描并加入所选图片专项，文件会增大。" : "内容图片由图片专项单独导出。"}是否继续？`
               : confirmRequest.type === "import"
                 ? confirmRequest.overwrite
-                  ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
-                  : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
+                  ? `覆盖导入会替换匹配记录并补充缺失项，保留未匹配的本机记录。所选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
+                  : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 保留本机数据，仅补缺失项。是否继续？`
                 : confirmRequest.type === "media-maintenance"
                   ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                   : confirmRequest.type === "orphan-theme"

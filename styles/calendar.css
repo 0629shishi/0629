@@ -1614,3 +1614,15 @@
 .memory-calendar-panel label { justify-content:space-between }
 .memory-calendar-panel label:has(input[type=checkbox]) { justify-content:flex-start }
 .memory-calendar-panel input { accent-color:var(--mc-tint) }
+
+.occasion-row { display:flex; overflow:auto; gap:6px; flex:none; padding:6px 14px; align-items:center; scrollbar-width:none; font-size:12px; }
+.occasion-row button,.occasion-panel button { flex:none; border-radius:16px; padding:5px 10px; background:color-mix(in srgb,currentColor 7%,transparent); }
+.occasion-row [aria-pressed=true] { color:white; background:#397268; }
+.occasion-panel { width:min(92%,390px); max-height:80%; overflow:auto; border-radius:22px; background:var(--c-calendar-bg); color:var(--c-calendar-ink); padding:20px; font-size:14px; }
+.occasion-panel header,.occasion-panel form,.occasion-panel fieldset div { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
+.occasion-panel label,.occasion-panel small { display:block; margin:9px 0; }
+.occasion-panel small { opacity:.74; line-height:1.55; }
+.occasion-panel input:not([type=checkbox]),.occasion-panel select { border:1px solid #8885; padding:6px; background:transparent; border-radius:9px; min-width:0; max-width:100%; }
+.occasion-panel hr,.occasion-card { margin:12px 0; border-color:#8884; }
+.occasion-panel fieldset:disabled { opacity:.6; }
+.occasion-card { padding:10px; background:#8881; border-radius:12px; overflow-wrap:anywhere; }

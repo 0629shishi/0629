@@ -233,11 +233,12 @@ export function FavoritesApp({ onClose }: { onClose: () => void }) {
     setTransferStatus("");
     try {
       const result = await createBackupBlob(["favorites"], { favoriteEntity: entity });
-      if (result.warnings.length) throw new Error(result.warnings.join("；"));
+      const missing = result.warnings.filter(w => w.startsWith("收藏媒体缺失")).length;
+      if (result.warnings.length > missing) throw new Error(result.warnings.join("；"));
       if (!result.manifest.totalRecords) throw new Error("没有可导出的收藏");
       const safeName = name.replace(/[\\/:*?"<>|]/g, "_").slice(0, 40);
       await downloadFile(result.blob, `收藏-${safeName}-${Date.now()}.zip`);
-      setTransferStatus(`已导出 ${result.manifest.totalRecords} 项收藏，包含语音、图片等媒体。`);
+      setTransferStatus(`已导出 ${result.manifest.totalRecords} 项收藏。${missing ? `有 ${missing} 处媒体缺失，已保留文字和原引用。` : "已包含可用媒体。"}`);
     } catch (error) {
       setTransferStatus(error instanceof Error ? error.message : "导出失败，请重试");
     } finally {
