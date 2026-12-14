@@ -742,6 +742,9 @@ export async function importSource(
           // A split backup's empty media placeholders must never erase a resident original.
           if (existing !== undefined && overwrite) {
             const old=existing as any,next=value as any;
+            if(payload.dbName==="AiPhoneYearReviewsDB"&&old?.music?.size&&next?.musicOmitted&&old.characterId===next.characterId&&old.identityId===next.identityId&&old.account===next.account){
+              next.music=old.music;delete next.musicOmitted;
+            }
             if(old?.blob?.size && next?.blob instanceof Blob && !next.blob.size)next.blob=old.blob;
             if(old?.dataUrl && next?.dataUrl==="")next.dataUrl=old.dataUrl;
             const preserve=(a:any,b:any)=>{

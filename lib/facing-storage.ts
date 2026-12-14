@@ -25,6 +25,7 @@ export const FACING_MEDIA_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,im
 const MEDIA_TYPES = new Set(FACING_MEDIA_ACCEPT.split(",").filter(value => !value.startsWith(".")));
 
 export type FacingAsset = {
+  createdAt?: string;
   id: string;
   characterId: string;
   category: "portrait" | "scene";
@@ -530,7 +531,7 @@ export async function saveFacingAsset(
   if (!MEDIA_TYPES.has(mediaType) || !blob.size) throw new Error("请选择支持的图片、动图或视频。");
   if (blob.size > 30 * 1024 * 1024) throw new Error("单个素材最大 30 MB。");
   const mediaId = await saveThemeAssetFromBlob(blob.slice(0, blob.size, mediaType), "facing_media");
-  const result = { ...asset, mediaId, mediaType };
+  const result: FacingAsset = { ...asset, createdAt: asset.createdAt || new Date().toISOString(), mediaId, mediaType };
   let saved = result;
   try {
     await kvUpdatePersisted(FACING_ASSETS_KEY, raw => {

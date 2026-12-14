@@ -81,8 +81,23 @@ export function awareness(scope:Scope,date:string){
 export function conflicts(plan:Pick<Occasion,"date"|"title">,item:{date:string;startTime:string;endTime:string;title:string}){
   if(plan.date!==item.date)return false;
   if(item.title===plan.title)return true;
-  const times=Array.from(plan.title.matchAll(/(\d{1,2})[:：]([0-5]\d)/g),m=>Number(m[1])*60+Number(m[2]));
+  // Only compare explicit clock times. A date-only promise remains in the prompt.
+  const times:number[]=[];
+  let period="";
+  for(const match of plan.title.matchAll(/(凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(\d{1,2})(?:[:：]([0-5]\d)|点(半|[0-5]?\d分?)?)/g)){
+    let hour=Number(match[2]);
+    if(hour>23)continue;
+    period=match[1]||period;
+    if(/下午|傍晚|晚上/.test(period)&&hour<12)hour+=12;
+    if(period==="中午"&&hour<6)hour+=12;
+    if(period==="凌晨"&&hour===12)hour=0;
+    const part=match[4];
+    times.push(hour*60+(part==="半"?30:Number(match[3]||part?.replace("分","")||0)));
+  }
   if(!times.length)return false;
   const minutes=(s:string)=>Number(s.slice(0,2))*60+Number(s.slice(3));
-  return minutes(item.startTime)<(times[1]??times[0]+1)&&minutes(item.endTime)>times[0];
+  const from=minutes(item.startTime),to=minutes(item.endTime);
+  if(times.length===2&&times[1]>times[0]&&/(?:到|至|[-~—～])/.test(plan.title))
+    return from<times[1]&&to>times[0];
+  return times.some(t=>from<=t&&t<to);
 }

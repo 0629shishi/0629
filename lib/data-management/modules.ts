@@ -181,6 +181,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     critical: true,
     sources: [
       { type: "indexeddb", dbName: "ai_phone_memory_db_v1", label: "记忆数据库" },
+      { type: "indexeddb", dbName: "AiPhoneYearReviewsDB", label: "年度相处报告" },
       {
         type: "kv",
         label: "记忆配置与计数",

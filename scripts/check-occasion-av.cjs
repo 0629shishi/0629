@@ -4,6 +4,16 @@ async function main(){
   await load("lib/settings-db.ts").hydrateSettingsDb();
   const c=load("lib/calendar-occasions.ts"),a=load("lib/occasion-interaction.ts");
   for(const [day,name] of Object.entries({"2026-02-16":"除夕","2026-02-17":"春节","2026-05-20":"520","2026-05-10":"母亲节","2026-06-19":"端午节","2026-09-25":"中秋节","2026-12-22":"冬至","2026-12-25":"圣诞节"}))assert(c.festivals(day).includes(name),day);
+  const china=load("lib/calendar-china.ts");
+  for(let y=2024;y<=2036;y++){
+    const names=new Set();
+    for(let m=1;m<=12;m++)for(let d=1;d<=31;d++){
+      const mark=china.getChinaCalendarMark([y,String(m).padStart(2,"0"),String(d).padStart(2,"0")].join("-"));
+      if(mark.solarTerm)names.add(mark.solarTerm);
+    }
+    assert.equal(names.size,24);
+  }
+  assert(c.festivals("2028-12-21").includes("冬至"));
   const scope={characterId:"one",identityId:"me"},session={contactId:"one"},now=new Date(2026,4,20,12);
   assert.equal(c.awareness(scope,"2026-05-20"),"");
   await c.changeConfig(x=>{x.policies.global={active:false,aware:true,allow:["gift"]};});
@@ -27,6 +37,9 @@ async function main(){
   assert.match(c.countdown(c.occasions(scope)[0],"2026-05-19"),/6 周年 · 还有 1 天/);
   assert.equal(c.occasions({...scope,identityId:"other"}).length,0);
   assert(c.conflicts({date:"d",title:"14:00-15:30 见面"},{date:"d",startTime:"15:00",endTime:"16:00",title:"上课"}));
+  const tea={date:"d",title:"下午2点半到4点喝茶"};
+  assert(c.conflicts(tea,{date:"d",startTime:"15:00",endTime:"15:59",title:"上课"}));
+  assert(!c.conflicts(tea,{date:"d",startTime:"16:00",endTime:"17:00",title:"上课"}));
   const source=load("lib/data-management/idb.ts");
   const input={type:"kv",records:[{key:"test-list",value:'[{"id":"a","x":2},{"id":"b"}]'}]};
   await kv.kvSetAsync("test-list",'[{"id":"a","x":1},{"id":"local"}]');

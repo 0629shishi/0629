@@ -1626,3 +1626,7 @@
 .occasion-panel hr,.occasion-card { margin:12px 0; border-color:#8884; }
 .occasion-panel fieldset:disabled { opacity:.6; }
 .occasion-card { padding:10px; background:#8881; border-radius:12px; overflow-wrap:anywhere; }
+
+.memory-calendar button.yr-entry{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:12px 16px;border:0;border-radius:14px;background:linear-gradient(108deg,#faf2dc,#ecd7b3);color:#573722;margin:10px 0}
+.yr-entry strong{font:600 17px serif;letter-spacing:.07em}
+.yr-entry small{font-size:12px}

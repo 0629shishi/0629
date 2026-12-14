@@ -5,12 +5,12 @@ import { getAudioBlob } from "./music-storage";
 import { sha256BlobHex } from "./sha256-stream";
 import type { DataModuleId } from "./data-management/types";
 
-export const AV_SOURCES = {chat:"聊天音视频",voice:"聊天生成语音",music:"本地音乐",favorites:"收藏音视频",other:"面对面语音及其他本地音视频"};
+export const AV_SOURCES = {chat:"聊天音视频",voice:"聊天生成语音",music:"本地音乐",review:"年鉴背景音乐",favorites:"收藏音视频",other:"面对面语音及其他本地音视频"};
 type Source = keyof typeof AV_SOURCES;
 export type AvSelection = {sources:Source[];days?:number};
 export const allAv:AvSelection={sources:Object.keys(AV_SOURCES) as Source[]};
 const music="ai_phone_music_db_v1", cache="AiPhoneMediaCacheDB", pending="AiPhoneAvRestoreDB";
-const targets = {chat:["AiPhoneChatDB","messages"],favorites:["AiPhoneFavoritesDB","items"],other:[cache,"entries"],music:[music,"tracks"]};
+const targets = {review:["AiPhoneYearReviewsDB","reports"],chat:["AiPhoneChatDB","messages"],favorites:["AiPhoneFavoritesDB","items"],other:[cache,"entries"],music:[music,"tracks"]};
 type Binding={source:Source;key:string;scope:string;entry?:string;at:string;remote?:string};
 type Entry={hash:string;size:number;mime:string;bindings:Binding[]};
 const av=(m:any)=>["audio","video"].includes(m?.mediaType)||["audio","video"].includes(m?.mediaData?.fileType);
@@ -18,6 +18,7 @@ const chosen=(b:Binding,s:AvSelection)=>s.sources.includes(b.source) &&
   (!s.days || !["chat","voice"].includes(b.source) || Date.parse(b.at)>=Date.now()-s.days*86400000);
 
 export function stripAv(db:string,store:string,value:any) {
+  if(db===targets.review[0] && value.music?.size)return {...value,music:undefined,musicOmitted:true};
   if(db===music && store==="audio_blobs") return undefined;
   if(db===cache && ["audio","video"].includes(value.mediaCategory)) return {...value,blob:new Blob([],{type:value.mimeType})};
   const clean=(m:any)=>av(m) && m.mediaUrl?.startsWith("data:") ? {...m,mediaUrl:"",avOmitted:true} : m;
@@ -61,6 +62,10 @@ export async function scanAv(selection:AvSelection,zip?:JSZip,written=new Set<st
       }
     }
   }
+  if(selection.sources.includes("review"))for await(const {key,value} of iterateImageRecords(targets.review[0],"reports")){
+    if(!value.music&&!value.musicOmitted)continue;
+    await add({source:"review",key:String(key),scope:JSON.stringify([value.characterId,value.identityId,value.account]),at:value.createdAt},async()=>value.music);
+  }
   if(selection.sources.includes("music"))for await(const {key,value} of iterateImageRecords(music,"tracks")){
     await add({source:"music",key:String(key),scope:value.addedAt||"",at:value.addedAt||""},async()=>{
       const blob=await getAudioBlob(String(key));
@@ -101,6 +106,7 @@ async function lookup(dbName:string,store:string,key:string){
 }
 function locate(b:Binding,row:any){
   if(!row)return;
+  if(b.source==="review")return JSON.stringify([row.characterId,row.identityId,row.account])===b.scope && row.createdAt===b.at?row:undefined;
   if(b.source==="music")return (row.addedAt||"")===b.scope?row:undefined;
   if(b.source==="other")return String(row.createdAt)===b.scope && ["audio","video"].includes(row.mediaCategory)?row:undefined;
   if((row.scopeKey??row.sessionId??"")!==b.scope)return;
@@ -111,6 +117,11 @@ async function apply(b:Binding,blob:Blob,hash:string,overwrite:boolean){
   const [db,store]=target(b);
   const current=locate(b,await lookup(db,store,b.key));
   if(!current)return "pending";
+  if(b.source==="review"){
+    if(!blob.type.startsWith("audio/"))throw Error("年鉴音乐格式错误");
+    const saved=await updateImageRecord(db,store,b.key,row=>locate(b,row)&&(!row.music?.size||overwrite)?{...row,music:blob,musicOmitted:false}:undefined);
+    return saved?"restored":"skipped";
+  }
   if(b.source==="music"){
     const saved=await updateImageRecord(music,"audio_blobs",b.key,old=>old?.size&&!overwrite?undefined:blob);
     return saved?"restored":"skipped";
@@ -140,7 +151,7 @@ export async function restoreAv(zip:JSZip,selected:Set<DataModuleId>|null,overwr
     const unmatched:Binding[]=[];
     for(const b of entry.bindings){
       if(!Object.hasOwn(AV_SOURCES,b.source)||typeof b.key!=="string"||typeof b.scope!=="string"||typeof b.at!=="string")throw Error("音视频位置无效");
-      const moduleId=b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat";
+      const moduleId=b.source==="review"?"memory":b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat";
       if(selected&&!selected.has(moduleId)){if(retry)unmatched.push(b);continue;}
       const status=await apply(b,blob,entry.hash,!retry&&overwrite);
       result[status]++;

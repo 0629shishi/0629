@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, MoreHorizontal, ChevronDown, Plus, Settings2, SlidersHorizontal, Star } from "lucide-react";
 import { buildMenstrualDayMap, loadMenstrualConfig, loadMenstrualRecords } from "@/lib/menstrual-storage";
 import { formatIsoDate, formatMonthDay, getMonthMatrix, getWeekDates, getWeekStartIso, isSameMonth, parseIsoDate } from "@/lib/calendar-utils";
@@ -15,12 +15,15 @@ import {
   type CalendarMemory, type CalendarReply, type CalendarSource, type MemoryCalendarState, type MemoryCalendarTag,
 } from "@/lib/memory-calendar";
 
+const YearReview=lazy(()=>import("./year-review"));
 const WEEK = ["一", "二", "三", "四", "五", "六", "日"];
 const knownSources = Object.keys(CALENDAR_SOURCES) as CalendarSource[];
 
 export function MemoryCalendar({ characterId, identityId, timeline }: { characterId: string; identityId?: string | null; timeline?:NativeTimelineEntry[] }) {
   const scope = useMemo(() => ({ characterId, identityId }), [characterId, identityId]);
   const [state, setState] = useState(() => loadMemoryCalendar(scope));
+  const [yearOpen,setYearOpen]=useState(false);
+  const closeYear=useCallback(()=>setYearOpen(false),[]);
   const [view, setView] = useState(state.view);
   const today = formatIsoDate(new Date());
   const [day, setDay] = useState(today);
@@ -185,6 +188,8 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       <button type="button" aria-label="筛选日历" onClick={() => setPanel("filter")}><SlidersHorizontal size={17}/></button>
       <button type="button" aria-label="日历记忆设置" onClick={() => setPanel("settings")}><Settings2 size={18}/></button>
     </header>
+    <button type="button" className="yr-entry" onClick={()=>setYearOpen(true)}><strong>这一年，我们</strong><small>年度相处报告 →</small></button>
+    {yearOpen&&<Suspense fallback={<p>正在打开年鉴…</p>}><YearReview initialId={characterId} close={closeYear}/></Suspense>}
     {!enabled ? <p>日历记忆已关闭，原有记录仍保留。可在右上角设置中开启。</p> : <>
     <div className="memory-calendar-bar">
       <button type="button" aria-label="上一页" onClick={() => shift(-1)}><ChevronLeft size={18}/></button>

@@ -537,7 +537,7 @@ export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
     const data=JSON.parse(await av.async("string"));
     if(data.format!=="float-av"||data.version!==1||!Array.isArray(data.entries))throw Error("音视频专项格式无效");
     createdAt??=data.createdAt;
-    for(const e of data.entries)for(const b of e.bindings)ids.add(b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat");
+    for(const e of data.entries)for(const b of e.bindings)ids.add(b.source==="review"?"memory":b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat");
   }
   if(images){
     const data=JSON.parse(await images.async("string"));
