@@ -895,6 +895,13 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     // 仅在完全未选择预设时保持注入兜底。
     const historyInjectionEnabled = !preset
         || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
+    // Only suppress a repeated summary when it is actually in an enabled prompt block.
+    // Keep the calendar date and leave stored memories untouched.
+    const calendarLine = (text:string) => text.split("\n").map(line=>{
+        const match=line.match(/^(?:重要经历索引 )?(\d{4}-\d\d-\d\d) (.{5,})$/);
+        if(!match || !blocks.some(block=>typeof block.text==="string" && block.text.includes(match[2])))return line;
+        return match[1]+" "+match[2].slice(0,4)+"…（见上文记忆）";
+    }).join("\n");
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
 
     if (!historyInjectionEnabled) {
@@ -902,7 +909,8 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     } else if (useChronologicalShortTerm) {
         pushChronologicalShortTermBlocks({
             blocks,
-            items: input.unifiedRecentItems!,
+            items: input.unifiedRecentItems!.map(item=>item.kind==="event"&&item.sourceTag==="memory_calendar"
+                ? {...item,text:calendarLine(item.text)}:item),
             history,
             resolvedUserName,
             characterName: character.name,
@@ -913,7 +921,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         });
     } else if (preset) {
         // Wrap chat history section in XML tags with per-feature recent blocks
-        const rb = input.recentBlocks ?? [];
+        const rb = (input.recentBlocks ?? []).map(b=>b.tag==="memory_calendar"?{...b,content:calendarLine(b.content)}:b);
         const lastBlock = rb.length > 0 ? rb[rb.length - 1] : null;
         // The last block wraps history (if it has empty content); others are complete blocks
         const historyWrapperTag = lastBlock && !lastBlock.content ? lastBlock.tag : null;

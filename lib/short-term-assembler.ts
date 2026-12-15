@@ -1,3 +1,4 @@
+import { recallCalendar } from "./memory-calendar";
 import { isNativeMemorySourceDeleted } from "./memory-source-deletions";
 import { loadNoteReactionMemoryEntries, noteReactionMemoryId } from "./personal-note-reaction-storage";
 import { facingEffectiveSettings, facingTurnText, loadFacingMeetings, loadFacingSettings } from "./facing-storage";
@@ -11,6 +12,7 @@ import { buildGroupAdminBracketText } from "./group-admin";
 import { loadMomentPosts, loadMomentComments } from "./moments-storage";
 import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
+import { speakerLookup } from "./memory-speaker";
 import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryConfig } from "./memory-types";
@@ -65,8 +67,12 @@ export type NativeTimelineEntry = {
     authorType?: "user" | "character" | "npc"; // who authored this entry
     postAuthorType?: "user" | "character"; // for moments: who owns the parent post
     sessionId?: string;
+    storySessionId?: string;
     chatAccountId?: string;
     userNickname?: string;
+    originalSpeaker?: string;
+    preCorrectionContent?: string;
+    facingIdentityId?: string | null;
     groupSessionId?: string; // for group chat: which group session
     groupName?: string;      // for group chat: display name of the group
     timestamp: string; // ISO date
@@ -184,6 +190,9 @@ function* assembleNativeTimeline(
         chatAccountId?: string | null;
         excludeChatSessionId?: string;
         excludeFacingMeetingId?: string;
+        excludeStorySessionId?: string;
+        beforeStoryDate?: string;
+        includeUnsummarizedStory?: boolean;
         includeDeleted?: boolean;
         signal?: AbortSignal;
         timeAware?: boolean;
@@ -208,9 +217,11 @@ function* assembleNativeTimeline(
     const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
     const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s));
 
+    const namesFor = speakerLookup(characterId);
     // Process group sessions
     for (const gs of groupSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
+        const corrected = namesFor(gs.id, gs.chatAccountId);
         const messages = loadChatMessages(gs.id);
         for (const msg of messages) {
             if (++processedMessages % 100 === 0) yield;
@@ -218,8 +229,10 @@ function* assembleNativeTimeline(
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
 
+            const originalSpeaker = msg.role === "user" ? msg.senderName || sessionUserName : undefined;
+            const displayName = originalSpeaker ? corrected(msg.id,originalSpeaker) : sessionUserName;
             let sender: string;
-            if (msg.role === "user") sender = msg.senderName || sessionUserName;
+            if (msg.role === "user") sender = displayName;
             else if (msg.role === "tool") sender = "工具";
             else if (isSystemInstructionMessage(msg)) sender = "系统指令";
             else if (msg.role === "system") continue; // skip system messages in group timeline
@@ -295,7 +308,9 @@ function* assembleNativeTimeline(
                 sourceDetail: "group",
                 authorType: msg.role === "user" ? "user" : "character",
                 chatAccountId: gs.chatAccountId,
-                userNickname: sessionUserName,
+                originalSpeaker,
+                preCorrectionContent: originalSpeaker && displayName !== originalSpeaker ? `${msgLabel} ${originalSpeaker}: ${content}` : undefined,
+                userNickname: originalSpeaker && displayName !== originalSpeaker ? displayName : sessionUserName,
                 groupSessionId: gs.id,
                 groupName: gs.groupName || "群聊",
                 timestamp: msg.createdAt,
@@ -306,6 +321,7 @@ function* assembleNativeTimeline(
 
     for (const session of directSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
+        const corrected = namesFor(session.id, session.chatAccountId);
         const messages = loadChatMessages(session.id);
         for (const msg of messages) {
             if (++processedMessages % 100 === 0) yield;
@@ -358,7 +374,9 @@ function* assembleNativeTimeline(
                 continue;
             }
 
-            const sender = msg.role === "user" ? (msg.senderName || sessionUserName) : msg.role === "tool" ? "工具" : `${charName}（对${sessionUserName}）`;
+            const originalSpeaker = msg.role === "user" ? msg.senderName || sessionUserName : msg.role === "assistant" ? sessionUserName : undefined;
+            const displayName = originalSpeaker ? corrected(msg.id,originalSpeaker) : sessionUserName;
+            const sender = msg.role === "user" ? displayName : msg.role === "tool" ? "工具" : `${charName}（对${displayName}）`;
             let content = stripStateAndInnerForPrompt(msg.content || "");
 
             // Action notifications: always override content to bracket format (stored content is natural language for UI)
@@ -424,7 +442,10 @@ function* assembleNativeTimeline(
                 sourceDetail: "direct",
                 sessionId: session.id,
                 chatAccountId: session.chatAccountId,
-                userNickname: sessionUserName,
+                originalSpeaker,
+                preCorrectionContent: originalSpeaker && displayName !== originalSpeaker
+                    ? `${msgLabel} ${msg.role === "user" ? originalSpeaker : charName + "（对" + originalSpeaker + "）"}: ${content}` : undefined,
+                userNickname: originalSpeaker && displayName !== originalSpeaker ? displayName : sessionUserName,
                 authorType: msg.role === "user" ? "user" : "character",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${content}`,
@@ -576,11 +597,16 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
         userName,
         charName,
+        excludeSessionId: options?.excludeStorySessionId,
+        beforeStoryDate: options?.beforeStoryDate,
+        includeUnsummarized: options?.includeUnsummarizedStory,
     });
     for (const storyEntry of storyEntries) {
         if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: storyEntry.id,
+            storySessionId: storyEntry.sessionId,
+            facingIdentityId: storyEntry.identityId,
             sourceApp: "story",
             sourceDetail: "story",
             timestamp: storyEntry.timestamp,
@@ -876,7 +902,7 @@ function* assembleNativeTimeline(
                 if (!body) continue;
                 const author = turn.role === "user" ? userName : turn.speakerName ?? charName;
                 const label = formatPromptEventLabel("面对面", turn.at, timeAware, timestampOptions);
-                entries.push({ id: turn.id, sessionId: turn.memorySessionId ?? meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
+                entries.push({ id: turn.id, facingIdentityId:meeting.identityId, sessionId: turn.memorySessionId ?? meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
                     timestamp: turn.at, content: `${label} ${author}（${turn.sceneName}）：${body}` });
             }
         }
@@ -1051,6 +1077,7 @@ export function prepareShortTermContext(
         /** 只读取该时间之后的跨应用最近事件；剧情分线用它隔离创建前的短期记忆。 */
         afterTimestamp?: string;
         timeAware?: boolean;
+        calendarIdentityId?: string | null;
         promptTimestampOptions?: PromptTimestampOptions;
     },
 ): {
@@ -1094,17 +1121,10 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_moments", order: FEATURE_ORDER.moments, entries: momentsEntries });
     }
 
-    if (appId !== "story" || timeline.some(entry => entry.sourceApp === "story" && entry.memorySupplement)) {
-        const storyEntries = timeline.filter(e =>
-            e.sourceApp === "story"
-            && (appId !== "story" || e.memorySupplement)
-            && e.sourceDetail !== "black_market_theater"
-            && !isChatOfflineEntry(e)
-        );
-        if (storyEntries.length > 0) {
-            raw.push({ tag: "recent_events", order: FEATURE_ORDER.story, entries: storyEntries });
-        }
-    }
+    const storyEntries = timeline.filter(e =>
+        e.sourceApp === "story" && e.sourceDetail !== "black_market_theater" && !isChatOfflineEntry(e)
+    );
+    if (storyEntries.length) raw.push({ tag: "recent_events", order: FEATURE_ORDER.story, entries: storyEntries });
 
     const theaterEntries = timeline.filter(e => e.sourceApp === "story" && e.sourceDetail === "black_market_theater");
     if (theaterEntries.length > 0) {
@@ -1304,6 +1324,25 @@ export function prepareShortTermContext(
             timestamp: item.timestamp,
             historyIndex,
         });
+    }
+
+    if (appId === "chat" || appId === "story" || appId === "facing") {
+        const input = [...history].reverse().find(message => message.role === "user")?.content || "";
+        const sentIds = new Set([...truncatedHistory.map(message => message.id),
+            ...timeline.filter(entry => survivingEntryIds.has(getNativeTimelineEntryKey(entry))).map(entry => entry.id)]);
+        const chatDays: NativeTimelineEntry[] = appId === "chat" ? history.filter(message => message.role === "user")
+            .map(message => ({ id: message.id, timestamp: message.createdAt, content: "", authorType: "user", sourceApp: "chat", sourceDetail: "direct" })) : [];
+        const calendarTimeline = timeline.filter(entry => entry.sourceApp !== "chat"
+            || (entry.chatAccountId ?? null) === (options?.chatAccountId ?? null));
+        const calendar = recallCalendar({
+            characterId,
+            identityId: options?.calendarIdentityId === undefined
+                ? resolveUserIdentity(characterId, appId)?.id : options.calendarIdentityId,
+        }, [...calendarTimeline, ...chatDays], input, sentIds, options?.afterTimestamp, appId, history.slice(-3,-1).map(m => m.content).join("\n"));
+        if (calendar) {
+            recentBlocks.push({ tag: "memory_calendar", content: calendar });
+            unifiedRecentItems.push({ kind: "event", sourceApp: appId, sourceTag: "memory_calendar", timestamp: new Date().toISOString(), text: calendar });
+        }
     }
 
     return { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems };

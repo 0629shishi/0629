@@ -181,6 +181,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     critical: true,
     sources: [
       { type: "indexeddb", dbName: "ai_phone_memory_db_v1", label: "记忆数据库" },
+      { type: "indexeddb", dbName: "AiPhoneYearReviewsDB", label: "年度相处报告" },
       {
         type: "kv",
         label: "记忆配置与计数",
@@ -191,6 +192,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_mem_core_count_",
           "ai_phone_mem_last_core_sum_",
           "ai_phone_manual_short_term_memory:",
+          "ai_phone_memory_calendar_v1:",
           "ai_phone_hidden_short_term_memory:",
           "ai_phone_memory_source_deletions_v1:",
           "note_wall_events_",
@@ -259,6 +261,8 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
         keys: [
           "ai_phone_calendar_plans_v1",
           "ai_phone_calendar_config_v1",
+          "ai_phone_occasions_v1",
+          "ai_phone_occasion_runs_v1",
           "ai_phone_diary_entries_v1",
           "ai_phone_personal_notes_v1",
           "ai_phone_personal_note_reactions_v1",

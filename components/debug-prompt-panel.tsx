@@ -23,6 +23,8 @@ import {
 } from "@/lib/moments-engine";
 import { previewCalendarPromptPayload } from "@/lib/calendar-engine";
 import { CHAT_APP_SETTINGS_UPDATED_EVENT, hydrateChatStorage, loadChatAppSettings, loadChatContacts, loadChatMessages, loadChatSessions, type ChatSession } from "@/lib/chat-storage";
+import { estimateTokens } from "@/lib/token-counter";
+import { loadFacingMeetings, facingEffectiveSettings, facingMeetingPosition, groupFacingScenes, loadFacingUsableAssets } from "@/lib/facing-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { getAllPosts } from "@/lib/moments-storage";
 import type { LLMMessage } from "@/lib/llm-prompt-assembler";
@@ -157,6 +159,7 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
     const [vnCharacterId, setVnCharacterId] = useState<string>("");
 
     // Extra app state
+    const [meetingId,setMeetingId] = useState("");
     const [extraResult, setExtraResult] = useState<PromptPreviewResult | null>(null);
     const [extraAppId, setExtraAppId] = useState<ExtraPromptAppId>("checkphone");
     const [extraCharacterId, setExtraCharacterId] = useState<string>("");
@@ -437,7 +440,7 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
     }
 
     async function handleStoryPreview() {
-        const session = storySessionOptions.find(item => item.id === storySessionId);
+        const session = loadStorySessions().find(item => item.id === storySessionId && getStorySessionOwnerKey(item) === storyOwnerKey);
         if (!session) return;
         setError(null);
         setLoading(true);
@@ -468,6 +471,7 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
                 participantIds: session.participantIds || [session.characterId],
                 storyMemory: {
                     independent: session.independentStory,
+                    openingRecentMemory: session.openingRecentMemory,
                     inheritRecentMemory: session.inheritRecentMemory ?? true,
                     startedAt: session.createdAt,
                 },
@@ -543,6 +547,11 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
         }
     }
 
+    const facingMeetings=useMemo(()=>!collapsed && mode==="facing" && extraCharacterId ?
+        loadFacingMeetings(extraCharacterId,resolveUserIdentity(extraCharacterId,"facing")?.id??null,true) : [],
+        [collapsed,mode,extraCharacterId]);
+    const selectedMeeting=facingMeetings.find(m=>m.id===meetingId)??facingMeetings[0];
+
     async function handleExtraPreview() {
         const requiresCharacter = extraAppId !== "shopping";
         if (requiresCharacter && !extraCharacterId) return;
@@ -550,7 +559,15 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
         setLoading(true);
         try {
             let result: PromptPreviewResult;
-            if (extraAppId === "checkphone") {
+            if(extraAppId==="facing"){
+                const meeting=loadFacingMeetings(extraCharacterId,resolveUserIdentity(extraCharacterId,"facing")?.id??null,true).find(m=>m.id===selectedMeeting?.id);
+                if(!meeting) throw new Error("请选择一条现有见面记录");
+                const character=loadCharacters().find(c=>c.id===meeting.characterId);
+                if(!character) throw new Error("找不到见面角色");
+                const {previewFacingPromptPayload}=await import("@/lib/facing-engine");
+                result=await previewFacingPromptPayload({character,meeting,settings:facingEffectiveSettings(character.id,undefined,meeting),
+                    scene:facingMeetingPosition(meeting).sceneName,scenes:groupFacingScenes(loadFacingUsableAssets(character.id)),signal:new AbortController().signal});
+            } else if (extraAppId === "checkphone") {
                 result = await previewCheckPhonePromptPayload(extraCharacterId, checkPhoneAppId);
             } else if (extraAppId === "reading") {
                 const book = loadBooks().find(item => item.id === readingBookId);
@@ -777,8 +794,23 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
         setMode(nextMode);
     }
 
-    const totalChars = displayMessages.reduce((sum, m) => sum + stringifyContent(m.content).length, 0);
-    const estimatedTokens = Math.round(totalChars / 2);
+    const groups = new Map<string,{tokens:number;indices:number[]}>();
+    let totalChars=0,estimatedTokens=0;
+    displayMessages.forEach((message,i)=>{
+        const text=stringifyContent(message.content), marker=message.marker??"";
+        const label=/calendar_write/.test(marker)||text.includes("【记忆日历操作】")?"日历识别规则"
+            : /memory_calendar/.test(marker)||text.includes("<memory_calendar>")?"日历记忆"
+            : /coreMemory|coreMemories|核心记忆/i.test(marker)?"核心记忆"
+            : /longTerm|长期记忆/i.test(marker)?"长期记忆"
+            : /shortTerm|短期记忆/i.test(marker)?"短期记忆"
+            : /WB:|worldbook|worldInfo/i.test(marker)?"世界书"
+            : /charDescription|charPersonality|persona|character|角色设定/i.test(marker)?"角色与身份"
+            : /History/i.test(marker)||(!marker && message.role!=="system")?"对话上下文"
+            : marker?"预设与格式":"应用指令";
+        const group=groups.get(label)??{tokens:0,indices:[]};
+        const n=estimateTokens(text);
+        totalChars+=text.length;estimatedTokens+=n;group.tokens+=n;group.indices.push(i);groups.set(label,group);
+    });
 
     const debugTabs: [DebugMode, string][] = [
         ["chat", activeChatSession?.isGroup ? "群聊" : "聊天"],
@@ -1030,6 +1062,10 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
     const renderExtraControls = () => (
         <>
             {extraAppId !== "shopping" && renderCharSelect(extraCharacterId, setExtraCharacterId)}
+            {extraAppId==="facing" && <select className="pv-select" aria-label="见面记录" value={selectedMeeting?.id??""} onChange={e=>{setMeetingId(e.target.value);setExtraResult(null);}}>
+                {!facingMeetings.length && <option value="">暂无见面记录</option>}
+                {facingMeetings.map(m=><option key={m.id} value={m.id}>{m.type==="independent"?"独立 · ":""}{m.title||facingMeetingPosition(m).sceneName} · {m.updatedAt.slice(0,10)}</option>)}
+            </select>}
             {extraAppId === "checkphone" && (
                 <select value={checkPhoneAppId} onChange={e => setCheckPhoneAppId(e.target.value as CheckPhoneAppId | "manifest")} className="pv-select">
                     <option value="manifest">桌面清单</option>
@@ -1247,6 +1283,16 @@ export function DebugPromptPanel({ combined = false }: { combined?: boolean } = 
             <div ref={scrollRef} className="pv-body">
                 {error && <div className="pv-error">{error}</div>}
 
+                {!!groups.size && <details style={{padding:"8px 0",fontSize:12}}>
+                  <summary>提示词组成 · 约 {estimatedTokens} Tokens</summary>
+                  <div style={{display:"flex",flexWrap:"wrap",gap:5,marginBlock:8}}>
+                    {Array.from(groups,([label,group])=><button key={label} type="button" className="pv-btn" onClick={()=>{
+                        setExpandedIdx(prev=>new Set([...prev,...group.indices]));
+                        requestAnimationFrame(()=>scrollRef.current?.querySelectorAll(".pv-msg")[group.indices[0]]?.scrollIntoView({block:"nearest"}));
+                    }}>{label} · {group.tokens}</button>)}
+                  </div>
+                  <small>按消息来源估算，合并消息归入一个分类。{!groups.has("日历记忆")&&"本次没有单独的日历回忆。"}日历识别规则用于记录新事件。</small>
+                </details>}
                 {displayMessages.map((msg, idx) => {
                     const isExpanded = expandedIdx.has(idx);
                     const textContent = stringifyContent(msg.content);

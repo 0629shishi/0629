@@ -466,7 +466,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
             <header><strong>增加分线</strong><button type="button" disabled={creatingBranch} onClick={() => setBranchModalOpen(false)}><XMarkIcon width={16} /></button></header>
             <label className="story-settings-field"><span>分线命名</span><input autoFocus disabled={creatingBranch} value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后" /></label>
             <label className="story-settings-toggle-row">
-              <span><strong>{independentStory ? "开场接入角色最近记忆" : "接入最近记忆"}</strong><small>{independentStory ? "只读取创建时的最近记忆，独立剧情不自动写回角色记忆" : "继承创建分线前的短期记忆；选择后不可逆"}</small></span>
+              <span><strong>{independentStory ? "开场接入角色最近记忆" : "接入最近记忆"}</strong><small>{independentStory ? "只读取创建时的最近记忆，独立剧情不自动写回角色记忆" : "接入主线和其他先前分线的短期记忆。关闭后从创建时开始，创建后不可更改。普通分线的经历仍会被主线记住。"}</small></span>
               <input type="checkbox" checked={independentStory ? readOpeningRecentMemory : inheritRecentMemory} disabled={creatingBranch} onChange={(event) => independentStory ? setReadOpeningRecentMemory(event.target.checked) : setInheritRecentMemory(event.target.checked)} />
             </label>
             <label className="story-settings-toggle-row">

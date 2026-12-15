@@ -60,6 +60,11 @@ async function main() {
     const staleReference = await retry(latest(), "安然独自站在窗边", true, false, false);
     assert.equal(staleReference.photoGenerationUsedReference, true);
     assert.match(requests.at(-1).body.get("prompt"), /FIXED_APPEARANCE/);
+    moments.saveMomentsConfig({ ...moments.loadMomentsConfig(), imageMode: "legacy" });
+    const legacy = await retry({ ...latest(), photoNoPeople: true }, "无人空景", true, false);
+    assert.equal(legacy.photoGenerationUsedReference, true);
+    assert.doesNotMatch(requests.at(-1).body.get("prompt"), /这是无人空景/);
+    moments.saveMomentsConfig({ ...moments.loadMomentsConfig(), imageMode: "scene" });
     await theme.deleteThemeAsset(asset);
     const afterDeletion = await retry(latest(), "安然独自坐在窗边", true, false, false);
     assert.equal(afterDeletion.photoGenerationUsedReference, false, "a missing image must not be marked as sent");

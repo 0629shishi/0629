@@ -50,9 +50,9 @@ async function fetchMedia(ref: string, image: boolean): Promise<Blob> {
 }
 
 /** Embed only media referenced by the selected favorites, independent of chat/theme databases. */
-export function createFavoriteExportTransform(entity?: FavoriteExportEntity, excludeMedia = false, collector?: MediaCollector): ExportRecordTransform {
+export function createFavoriteExportTransform(entity?: FavoriteExportEntity, excludeMedia = false, collector?: MediaCollector, warnings?: string[]): ExportRecordTransform {
   const urls = new Map<string, unknown>();
-  const resolve = async (ref: string, image: boolean, inline = false): Promise<unknown> => {
+  const read = async (ref: string, image: boolean, inline = false): Promise<unknown> => {
     if (!ref || ref.startsWith("data:")) return ref;
     const key = `${inline ? "inline:" : ""}${ref}`;
     if (urls.has(key)) return urls.get(key);
@@ -74,6 +74,14 @@ export function createFavoriteExportTransform(entity?: FavoriteExportEntity, exc
     return portable;
   };
 
+  const resolve = async (ref:string,image:boolean,inline=false) => {
+    try { return await read(ref,image,inline); }
+    catch (error) {
+      if (!warnings) throw error;
+      warnings.push("收藏媒体缺失，已保留原引用及文字");
+      return ref;
+    }
+  };
   const richText = async (text: string): Promise<string> => {
     // HTML attributes, Markdown images and CSS images can also carry local/temporary URLs.
     const pattern = /((?:\b(?:src|poster)\s*=\s*["']|!\[[^\]]*\]\(\s*|url\(\s*["']?))((?:https?:\/\/|blob:|theme-asset:\/\/|asset:\/\/|media-store:\/\/)[^\s"'<>)]*)/gi;

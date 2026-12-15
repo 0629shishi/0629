@@ -55,6 +55,13 @@ async function main() {
         "./memory-storage": { loadMemoryConfig: () => ({}) },
         "./chat-plugin-hooks": { runChatPluginTransform: async (_event, value) => ({ ...value, hint: "" }) },
         "./chat-avatar-intent": { findUserAvatarChangeIntent: () => null },
+        "./memory-calendar": {
+            calendarDate: value => value,
+            sharedCalendar: () => ({ prompt: "" }),
+            calendarWritePrompt: () => "",
+            loadMemoryCalendar: () => ({}),
+            splitCalendarReply: text => ({ text, actions: [] }),
+        },
         "./chat-moments-cover-intent": coverIntent,
         "./music-service": { isNeteaseConfigured: () => false },
         "./calendar-storage": { getCurrentCalendarScheduleForPrompt: () => "", buildCalendarScheduleMarker: () => "" },

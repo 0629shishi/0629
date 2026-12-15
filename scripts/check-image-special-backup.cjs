@@ -27,7 +27,7 @@ async function main(){
   await theme.writeThemeAssetRecords([{id:'wallpaper',type:'wallpaper',mimeType:'image/png',dataUrl:'data:image/png;base64,'+Buffer.from('wallpaper bytes').toString('base64'),updatedAt:new Date().toISOString()}]);
   const selection={...images.DEFAULT_IMAGE_SELECTION,days:7};
   const scan=await images.scanImageBackup(selection);assert.equal(scan.count,2,'shared originals deduplicate across all four modules');
-  assert.deepEqual(scan.modules,{facing:1,story:1,dwelling:1,chat:2});assert.equal(scan.missing,0);
+  assert.deepEqual(scan.modules,{favorites:0,facing:1,story:1,dwelling:1,chat:2});assert.equal(scan.missing,0);
   assert.ok(!scan.package.images.some(image=>image.mimeType.startsWith('audio/')));
   assert.equal((await images.scanImageBackup({...selection,days:15})).count,2);assert.equal((await images.scanImageBackup({...selection,days:undefined})).count,3);
   const archive=await images.createImageBackup(selection),JSZip=require('jszip'),zip=await JSZip.loadAsync(archive.blob);
@@ -36,6 +36,13 @@ async function main(){
   const combined=await backup.createBackupBlob(['chat','social','creative','desktop','characters'],{separateContentImages:true,excludeMedia:false,imagePackage:selection});
   assert.equal(combined.manifest.imagePackage,true);const combinedZip=await JSZip.loadAsync(combined.blob);assert.ok(combinedZip.file('image-manifest.json'));
   assert.deepEqual((await backup.importBackupBlob(normal.blob,undefined,{overwrite:true})).errors,[]);
+  assert.equal((await media.loadMediaBlob(ref)).blob.size,shared.size,'a placeholder must not erase an existing original');
+  assert.ok(await theme.getThemeAssetDataUrl(face.mediaId));
+  // Simulate restoring the base on a device with no original bytes.
+  await native.updateImageRecord('AiPhoneMediaCacheDB','entries',ref.slice(14),()=>null);
+  await native.updateImageRecord('ai_phone_theme_db_v1','assets',face.mediaId,()=>null);
+  await native.updateImageRecord('AiPhoneChatDB','messages',im.id,()=>null);
+  await backup.importBackupBlob(normal.blob,undefined,{overwrite:true});
   assert.equal((await media.loadMediaBlob(ref)).blob.size,0,'ordinary backup leaves the reference while omitting content image bytes');
   assert.equal(await theme.getThemeAssetDataUrl(face.mediaId),'');
   assert.ok((await media.loadMediaBlob(voice)).blob.size,'ordinary backup still includes configured audio');

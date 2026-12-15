@@ -89,7 +89,7 @@ function emitUpdated(): void {
   if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(FAVORITES_UPDATED_EVENT));
 }
 
-function resolveScope(chatAccountId: string | null, userIdentityId: string | null): {
+export function resolveScope(chatAccountId: string | null, userIdentityId: string | null): {
   scopeKey: string;
   scopeLabel: string;
 } {

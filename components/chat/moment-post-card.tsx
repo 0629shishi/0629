@@ -278,14 +278,14 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         setHasRef(latestHasRef);
         setHasUserRef(latestHasUserRef);
         const description = post.photoDescription?.trim() || "";
-        const noPeople = post.photoNoPeople === true || isMomentEmptyScene(description);
+        const noPeople = momentsConfig.imageMode !== "legacy" && (post.photoNoPeople === true || isMomentEmptyScene(description));
         setPhotoPromptDraft(description);
         setPhotoNoPeopleDraft(noPeople);
         setPhotoUseReferenceDraft(!noPeople && latestHasRef && post.photoUseReferenceImage === true);
         setPhotoUseUserReferenceDraft(!noPeople && latestHasUserRef && post.photoNoPeople !== undefined && post.photoUseUserReferenceImage === true);
         setPhotoRetryError("");
         setShowPhotoPromptEditor(true);
-    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople]);
+    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople, momentsConfig.imageMode]);
     const handleRegeneratePhotoWithPrompt = useCallback(() => {
         const nextDescription = photoPromptDraft.trim();
         if (!nextDescription) {
@@ -478,7 +478,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 placeholder="输入图片提示词"
                                 disabled={photoRegenerating}
                             />
-                            <label className="chat-generated-image-prompt-check">
+                            {momentsConfig.imageMode !== "legacy" && <label className="chat-generated-image-prompt-check">
                                 <input type="checkbox" checked={photoNoPeopleDraft || isMomentEmptyScene(photoPromptDraft)}
                                     disabled={photoRegenerating || isMomentEmptyScene(photoPromptDraft)}
                                     onChange={event => {
@@ -489,13 +489,13 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                         }
                                     }}/>
                                 <span>无人空景</span>
-                            </label>
+                            </label>}
                             {hasRef ? (
                                 <label className="chat-generated-image-prompt-check">
                                     <input
                                         type="checkbox"
                                         checked={photoUseReferenceDraft}
-                                        disabled={photoRegenerating || photoNoPeopleDraft || isMomentEmptyScene(photoPromptDraft)}
+                                        disabled={photoRegenerating || photoNoPeopleDraft || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(photoPromptDraft))}
                                         onChange={e => setPhotoUseReferenceDraft(e.target.checked)}
                                     />
                                     <span>使用角色参考图（角色出镜）</span>
@@ -508,7 +508,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                     <input
                                         type="checkbox"
                                         checked={photoUseUserReferenceDraft}
-                                        disabled={photoRegenerating || photoNoPeopleDraft || isMomentEmptyScene(photoPromptDraft)}
+                                        disabled={photoRegenerating || photoNoPeopleDraft || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(photoPromptDraft))}
                                         onChange={e => setPhotoUseUserReferenceDraft(e.target.checked)}
                                     />
                                     <span>使用用户参考图（用户出镜）</span>

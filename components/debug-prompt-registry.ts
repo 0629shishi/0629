@@ -1,4 +1,5 @@
 export type ExtraPromptAppId =
+    | "facing"
     | "checkphone"
     | "reading"
     | "dwelling"
@@ -17,6 +18,7 @@ export type ExtraPromptAppDefinition = {
 };
 
 export const EXTRA_PROMPT_APPS: ExtraPromptAppDefinition[] = [
+    { id:"facing", label:"面对面", emptyText:"选择角色和见面记录后点击「预览」" },
     { id: "checkphone", label: "查手机", emptyText: "选择角色与查手机 APP 后点击「预览」" },
     { id: "reading", label: "阅读", emptyText: "选择角色、书籍、章节和任务后点击「预览」" },
     { id: "dwelling", label: "栖所", emptyText: "选择角色与栖所任务后点击「预览」" },

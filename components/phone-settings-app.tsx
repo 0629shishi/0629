@@ -1,5 +1,6 @@
 "use client";
 
+import { readIntro, saveIntro, type IntroMode } from "@/lib/intro-mode";
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, createContext, type CSSProperties, type ReactNode } from "react";
 import { Activity, Check, ChevronRight, Clock, Database, FileText, Fingerprint, Globe, HardDrive, Image, Info, KeyRound, Laptop, Layers, LayoutGrid, Link2, Loader2, LogOut, MessagesSquare, MessageSquare, Mic, SlidersHorizontal, UserCircle, Wrench, X, CloudUpload } from "lucide-react";
 import { ConfirmDialog } from "./ui/modal";
@@ -116,6 +117,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
     const [combinedFloatingTools, setCombinedFloatingTools] = useState(false);
     const [floatingDockEnabled, setFloatingDockEnabled] = useState(false);
     const [floatingDockSheetOpen, setFloatingDockSheetOpen] = useState(false);
+    const [intro,setIntro] = useState(readIntro);
     const [keepAlive, setKeepAlive] = useState(false);
     // 角色电脑：施工中弹窗（返回 / 仍要看看）
     const pageBodyRef = useRef<HTMLDivElement | null>(null);
@@ -434,6 +436,22 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                         </div>
                         <div className="settings-realtime-section">
                             <h3 className="settings-menu-section-title">Runtime</h3>
+                            <div className="app-card card-featured settings-toggle-card">
+                                <span className="card-icon card-icon-glass"><GlassIcon name="time-aware" /></span>
+                                <div className="card-featured-body">
+                                    <div className="card-featured-label">开屏动画</div>
+                                    <div className="card-featured-desc">下次启动生效 · 新用户默认经典版</div>
+                                </div>
+                                <select aria-label="开屏动画" value={intro} style={{color:"inherit",maxWidth:"42%",padding:"8px 4px",borderRadius:10,background:"transparent"}} onChange={e=>{
+                                    const next=e.target.value as IntroMode;
+                                    try { saveIntro(next); setIntro(next); }
+                                    catch { window.alert("无法保存本机启动设置"); }
+                                }}>
+                                    <option value="off">关闭</option>
+                                    <option value="classic">经典版</option>
+                                    <option value="bow">蝴蝶结版</option>
+                                </select>
+                            </div>
                             <div className="app-card card-featured settings-toggle-card">
                                 <span className="card-icon card-icon-glass">
                                     <GlassIcon name="time-aware" />

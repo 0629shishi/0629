@@ -2,15 +2,17 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { SpeakerRepair } from "./speaker-repair";
 import { X } from "lucide-react";
 import { getNativeTimelineEntryKey, loadNativeTimelineAsync, type NativeTimelineEntry } from "@/lib/short-term-assembler";
 import { MEMORY_SCAN_SOURCES, memorySource, scanShortMemory, type MemoryCandidate } from "@/lib/short-term-memory-repair";
 import { importShortMemories, persistShortMemoryChanges, restoreNativeTimelineEntries } from "@/lib/short-term-memory-records";
 import { MEMORY_PASTE_EXAMPLES, parseChatMemoryFile, parseMemoryPaste, type ManualMemorySource } from "@/lib/short-term-memory-import";
 
-export function MemoryRepairDialog({ characterId, characterName, scope, current, onClose, onImported }: {
-  characterId: string; characterName: string; scope: "short" | "shared"; current: NativeTimelineEntry[]; onClose: () => void; onImported: () => void;
+export function MemoryRepairDialog({ characterId, characterName, scope, current, onClose, onImported, onSpeakerChange }: {
+  characterId: string; characterName: string; scope: "short" | "shared"; current: NativeTimelineEntry[]; onClose: () => void; onImported: () => void; onSpeakerChange?: () => void;
 }) {
+  const [namesOpen, toggleNames] = useState(false);
   const [sources, setSources] = useState(new Set(["chat", "group", "moments", "story", "vn"]));
   const [candidates, setCandidates] = useState<MemoryCandidate[] | null>(null);
   const [selected, setSelected] = useState(new Set<string>());
@@ -76,6 +78,10 @@ export function MemoryRepairDialog({ characterId, characterName, scope, current,
     <section className="modal-dialog memory-repair-dialog">
       <header><div><strong>扫描遗漏／误删记忆</strong><small>{characterName} · {scope === "shared" ? "共享事件" : "短期记忆"}</small></div><button type="button" aria-label="关闭记忆扫描" disabled={saving} onClick={onClose}><X size={20} /></button></header>
       <main>
+        {scope === "short" && <details className="speaker-fold" onToggle={e=>toggleNames(e.currentTarget.open)}>
+          <summary>修正旧昵称</summary>
+          {namesOpen && <SpeakerRepair characterId={characterId} current={current} disabled={busy || saving} changed={()=>{onSpeakerChange?.();onClose()}}/>}
+        </details>}
         <p>选择来源，从本机已保存的记录核对。剧情主线、分线一起扫描；其他 APP 仅扫描已保存的记忆事件。日记本次不扫描。</p>
         <div className="memory-repair-actions"><button type="button" disabled={busy} onClick={() => setSources(new Set(MEMORY_SCAN_SOURCES.map(([id]) => id)))}>全选来源</button><button type="button" disabled={busy} onClick={() => setSources(new Set())}>取消来源全选</button></div>
         <div className="memory-repair-sources">{MEMORY_SCAN_SOURCES.map(([id, name]) => <label key={id}><input type="checkbox" disabled={busy} checked={sources.has(id)} onChange={event => setSources(previous => { const next = new Set(previous); if (event.target.checked) next.add(id); else next.delete(id); return next; })} />{name}</label>)}</div>

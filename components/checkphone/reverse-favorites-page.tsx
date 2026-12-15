@@ -5,10 +5,10 @@ import { favoriteImageDataUrl, reverseAllowedFavorites } from "@/lib/reverse-fav
 import type { ReverseScope } from "@/lib/reverse-phone-types";
 import type { ReverseScreen } from "./use-reverse-phone";
 
-function Image({ mediaRef, name }: { mediaRef: string; name: string }) {
+function Image({ mediaRef, name, fallback }: { fallback?:string; mediaRef: string; name: string }) {
   const [full,setFull]=useState(false);
   const [image,setImage]=useState<{ref:string;url?:string}>();
-  useEffect(()=>{let active=true;void favoriteImageDataUrl(mediaRef).then(url=>{if(active)setImage({ref:mediaRef,url});}).catch(()=>{if(active)setImage({ref:mediaRef});});return()=>{active=false;};},[mediaRef]);
+  useEffect(()=>{let active=true;void favoriteImageDataUrl(mediaRef).catch(()=>undefined).then(url=>url || (fallback && fallback!==mediaRef ? favoriteImageDataUrl(fallback) : undefined)).then(url=>{if(active)setImage({ref:mediaRef,url});}).catch(()=>{if(active)setImage({ref:mediaRef});});return()=>{active=false;};},[mediaRef,fallback]);
   return image?.ref===mediaRef&&image.url ? <span data-rp-image-state="ready"><img src={image.url} alt={name} role={name==="收藏原图"?"button":undefined} tabIndex={name==="收藏原图"?0:undefined} onKeyDown={event=>{if(name==="收藏原图"&&(event.key==="Enter"||event.key===" ")){event.preventDefault();setFull(true);}}} onClick={event=>{if(name==="收藏原图"){event.stopPropagation();setFull(true);}}}/>{full&&<span className="rp-favorite-full" role="dialog" aria-label="收藏原图" onClick={event=>{event.stopPropagation();setFull(false);}}><button type="button">关闭原图</button><img src={image.url} alt="收藏原图放大"/></span>}</span> : <span data-rp-image-state={image?.ref===mediaRef?"missing":"loading"}>图片暂未载入</span>;
 }
 export function ReverseFavoritesPage({ scope, characterId, screen, onScreen, onBack }: {
@@ -30,10 +30,10 @@ export function ReverseFavoritesPage({ scope, characterId, screen, onScreen, onB
     <main className="rp-scroll" data-rp-favorites-scroll key={selected?.id??`${tab}:${page}:${filter}`}>
       {selected&&entry?<article className="rp-detail" data-rp-favorite-detail={selected.id}>
         <h3>{selected.title}</h3><small>{FAVORITE_CATEGORY_LABELS[selected.category]} · {selected.entityName}</small>
-        <section data-rp-entry><b>{entry.senderName}</b>{entry.mediaType==="image"&&entry.mediaUrl&&<Image mediaRef={entry.mediaUrl} name="收藏原图"/>}
-        {entry.mediaType&&!["image","text"].includes(entry.mediaType)&&<p>此条为{entry.mediaType}，本页面未播放音视频。</p>}
-        <p>{expanded?entry.content:entry.content.slice(0,180)}{!expanded&&entry.content.length>180?"…":""}</p>
-        {!expanded&&entry.content.length>180&&<button data-rp-target="favorites:expand" onClick={()=>setExpanded(true)}>展开全文</button>}
+        <section data-rp-entry><b>{entry.senderName}</b>{entry.mediaType==="image"&&entry.mediaUrl&&<Image mediaRef={typeof entry.mediaData?.imageGenerationMediaRef==="string" ? entry.mediaData.imageGenerationMediaRef : entry.mediaUrl} fallback={entry.mediaUrl} name="收藏原图"/>}
+        {entry.mediaType&&!["image","text"].includes(entry.mediaType)&&<p>{entry.mediaType==="audio" ? `语音文字 · ${entry.mediaData?.label || entry.content || "暂无转写"}` : "本页面未播放音视频。"}</p>}
+        {entry.mediaType!=="audio" && <p>{expanded?entry.content:entry.content.slice(0,180)}{!expanded&&entry.content.length>180?"…":""}</p>}
+        {entry.mediaType!=="audio" && !expanded&&entry.content.length>180&&<button data-rp-target="favorites:expand" onClick={()=>setExpanded(true)}>展开全文</button>}
         </section>
         {selected.entries.length>1&&<nav><button disabled={!entryIndex} onClick={()=>{setEntryIndex(value=>value-1);setExpanded(false);}}>上一条</button><span>{entryIndex+1}/{selected.entries.length}</span><button data-rp-target="favorites:next-entry" disabled={entryIndex>=selected.entries.length-1} onClick={()=>{setEntryIndex(value=>value+1);setExpanded(false);}}>下一条</button></nav>}
       </article>:<><div className={tab==="images"?"rp-favorites-grid":"rp-favorites-list"}>{rows.map(item=>{

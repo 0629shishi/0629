@@ -1,0 +1,192 @@
+.yr-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  background: var(--yr-bg);
+  color: var(--yr-ink);
+  overflow: hidden;
+  font:
+    14px/1.6 system-ui,
+    sans-serif;
+  isolation: isolate;
+  overscroll-behavior: contain;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.yr-screen * {
+  box-sizing: border-box;
+}
+.yr-screen button,
+.yr-file {
+  color: inherit;
+  background: transparent;
+  font-size: 14px;
+  padding: 9px 5px;
+  cursor: pointer;
+  border: none;
+}
+.yr-screen button:disabled {
+  opacity: 0.48;
+}
+.yr-screen fieldset {
+  border: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+.yr-reader {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.yr-reader iframe {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}
+.yr-nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.yr-reader > .yr-nav {
+  padding: 4px 14px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+.yr-actions {
+  position: absolute;
+  inset: calc(54px + env(safe-area-inset-top)) 12px auto auto;
+  max-width: min(300px, 92vw);
+  padding: 12px 20px;
+  border-radius: 20px;
+  box-shadow: 0 10px 65px #0004;
+  background: var(--yr-bg);
+}
+.yr-actions button {
+  width: 100%;
+  text-align: left;
+  min-height: 46px;
+}
+.yr-screen .yr-toast {
+  position: absolute;
+  bottom: 14%;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--yr-ink);
+  color: var(--yr-bg);
+  border-radius: 12px;
+  padding: 10px 14px;
+  width: max-content;
+  max-width: 85%;
+  overflow-wrap: anywhere;
+}
+.yr-form {
+  width: min(100%, 540px);
+  margin: auto;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 22px 48px;
+}
+.yr-form small,
+.yr-actions small {
+  font-size: 12px;
+  line-height: 1.6;
+  opacity: 0.8;
+  display: block;
+}
+.yr-title {
+  position: relative;
+  overflow: hidden;
+  padding: 36px 0 20px;
+}
+.yr-title i {
+  position: absolute;
+  right: 0;
+  top: 0;
+  font: italic clamp(44px, 13vw, 64px)/1 Georgia;
+  color: var(--yr-wash);
+  z-index: -1;
+}
+.yr-title h2 {
+  font: 500 32px/1.5 serif;
+  letter-spacing: 0.05em;
+  margin: 10px 0;
+}
+.yr-title p {
+  margin: 0;
+}
+.yr-pair,
+.yr-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 10px;
+}
+.yr-options {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 18px 2px;
+  gap: 10px;
+}
+.yr-options button {
+  font-size: 12px;
+  border-radius: 12px;
+  border: 1px solid #8883;
+  text-align: left;
+  padding: 10px;
+}
+.yr-options button[aria-pressed="true"] {
+  outline: 2px solid var(--yr-accent);
+  outline-offset: 2px;
+}
+.yr-options b {
+  display: block;
+  font: italic 23px Georgia;
+  margin-bottom: 8px;
+}
+.yr-form label {
+  display: block;
+  margin: 10px 0;
+  min-width: 0;
+}
+.yr-form :is(select, input[type="number"], textarea) {
+  display: block;
+  width: 100%;
+  color: inherit;
+  background: color-mix(in srgb, var(--yr-ink) 5%, var(--yr-bg));
+  font-size: 16px;
+  border: 1px solid #8884;
+  border-radius: 12px;
+  margin-top: 6px;
+  padding: 10px;
+}
+.yr-form input[type="checkbox"] {
+  accent-color: var(--yr-accent);
+  width: 17px;
+  height: 17px;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.yr-form label.yr-file {
+  padding: 0;
+  color: var(--yr-accent);
+  text-decoration: underline;
+}
+.yr-form .yr-go {
+  width: 100%;
+  border-radius: 18px;
+  background: var(--yr-ink);
+  color: var(--yr-bg);
+  padding: 14px;
+  margin: 16px 0;
+  font-weight: 600;
+}
+.yr-form section {
+  border-top: 1px solid #8884;
+  padding-top: 14px;
+  margin-top: 12px;
+}
+.yr-form section button {
+  text-align: left;
+}

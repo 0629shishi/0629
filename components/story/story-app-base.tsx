@@ -1528,12 +1528,15 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
   async function handleMergeStoryBranches(sessionIds: string[], deleteSources: boolean) {
     const result = await mergeStoryBranchesIntoMain(activeOwnerType, activeOwnerId, sessionIds, deleteSources);
-    if (!result.mergedSessionIds.length) {
-      alert("所选分线没有新的待合并内容；独立剧情不参与合并，旧消息不会重复加入。");
-      return;
-    }
-    setStorageVersion((value) => value + 1);
-    alert(`已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条剧情消息${deleteSources ? "，原分线已删除" : ""}${result.skippedSessionIds.length ? `；跳过 ${result.skippedSessionIds.length} 条不可合并的剧情` : ""}。`);
+    if (!result.mergedSessionIds.length) throw new Error("所选分线没有待合并内容。");
+    const main = loadStorySessionsForOwner(activeOwnerType, activeOwnerId)
+      .find(session => (session.branchId || "main") === "main");
+    if (main) activateStorySession(main);
+    setComposerCatalogOpen(false);
+    setSettingsOpen(false);
+    window.dispatchEvent(new CustomEvent("global-notice", {
+      detail: `已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条消息`,
+    }));
   }
 
   async function handleQuickStoryCreate() {
@@ -1709,7 +1712,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       const result = await generateStoryCompletion(characterId, historyForGeneration, {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
+        settings: loadStorySessions().find(session => session.id === sessionId)?.settings,
         globalSettings: storyGlobalSettings,
         round: nextStoryRound(sessionId),
         floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
@@ -2265,7 +2268,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       const result = await generateStoryCompletion(characterId, contextMessages, {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
+        settings: loadStorySessions().find(session => session.id === sessionId)?.settings,
         globalSettings: storyGlobalSettings,
         round: firstDiscardedMessage?.role === "assistant" ? firstDiscardedMessage.round : nextStoryRound(sessionId),
         floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
@@ -2392,6 +2395,10 @@ export function StoryApp({ onClose }: StoryAppProps) {
           onClose={() => setSettingsOpen(false)}
           onUiPrefsChange={(next) => applySessionUpdates({ uiPrefs: next })}
           onSettingsChange={(next) => applySessionUpdates({ settings: next })}
+          onSettingsPatch={(patch) => {
+            const latest = loadStorySessions().find(session => session.id === activeSessionId);
+            if (latest) applySessionUpdates({ settings: { ...latest.settings, ...patch } });
+          }}
           onGlobalSettingsChange={updateStoryGlobal}
           onSchemeRepoChange={saveStorySchemeRepository}
           onTagsChange={(foldTags, contextExcludedTags) => {
@@ -2979,7 +2986,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
           <section className="story-dialog story-quick-story-dialog" role="dialog" aria-modal="true" aria-label="快捷进入新剧情">
             <header><strong>快捷进入新剧情</strong><button type="button" disabled={quickStoryCreating} onClick={() => setQuickStoryOpen(false)}><XMarkIcon width={16} /></button></header>
             <p className="story-quick-story-question">是否结束当前剧情，快捷进入新剧情？</p>
-            <p className="story-settings-note">新分线会按当前时间自动命名，之后可在剧情目录中修改。</p>
+            <p className="story-settings-note">普通新剧情默认接入主线及先前分线的短期记忆。按当前时间命名，可在目录中改名。</p>
             <label className="story-settings-toggle-row">
               <span><strong>独立剧情分线</strong></span>
               <input type="checkbox" checked={quickStoryIndependent} disabled={quickStoryCreating} onChange={(event) => setQuickStoryIndependent(event.target.checked)} />

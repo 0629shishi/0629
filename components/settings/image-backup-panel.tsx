@@ -39,7 +39,7 @@ export function ImageBackupPanel({ selection, onChange, attached, onAttach, disa
         <div className="image-backup-modules"><label><input type="checkbox" checked={selection.chat} onChange={event=>change({...selection,chat:event.target.checked})}/>聊天图片</label><label><input type="checkbox" checked={selection.moments} onChange={event=>change({...selection,moments:event.target.checked})}/>朋友圈图片</label></div>
         <div className="image-backup-ranges" role="group" aria-label="聊天图片时间范围">{([undefined,3,7,15] as const).map(days=><button key={days??0} type="button" aria-pressed={selection.days===days} onClick={()=>change({...selection,days})}>{days?`最近${days}天`:"全部"}</button>)}</div>
       </fieldset>
-      <p className="menu-desc">其他模块包含全部已保存成品。只处理图片；语音和视频沿用常规备份。头像、主题、图标、壁纸等常驻资源随对应常规模块完整保留。</p>
+      <p className="menu-desc">其他模块包含全部已保存成品。只处理图片；语音和视频请勾选音视频专项。头像、主题、图标、壁纸等常驻资源随对应常规模块完整保留。</p>
       <div className="data-menu-actions"><button type="button" className="ui-btn ui-btn-outline" disabled={blocked||!hasSelection} onClick={()=>void run(async()=>{setReady(undefined);setScan(await scanImageBackup(selection,undefined,updateProgress));})}><ScanLine size={16}/>扫描图片</button>
         <button type="button" className="ui-btn ui-btn-outline" disabled={blocked||!hasSelection} onClick={()=>void run(async()=>{
           const result=await createImageBackup(selection,updateProgress);setScan(result.scan);
@@ -47,7 +47,7 @@ export function ImageBackupPanel({ selection, onChange, attached, onAttach, disa
           setReady({blob:result.blob,name:`momo-images-${new Date().toISOString().slice(0,10)}.zip`});setStatus("图片备份已生成，请点下方按钮保存文件。");
         })}><Download size={16}/>单独导出图片</button></div>
       {working&&<p role="status">图片处理中… {progress}</p>}
-      {scan&&<section className="image-backup-scan" aria-label="图片扫描结果">{selection.modules.map(id=><div key={id}><span>{IMAGE_BACKUP_MODULES[id]}</span><span>{scan.modules[id]} 张</span></div>)}<p>共 {scan.count} 张不同图片 · {formatBytes(scan.bytes)}{scan.missing?` · ${scan.missing} 个引用缺少原图`:""}</p><small>跨模块相同图片只打包一份。导出时自动重新扫描。</small></section>}
+      {scan&&<section className="image-backup-scan" aria-label="图片扫描结果">{selection.modules.map(id=><div key={id}><span>{IMAGE_BACKUP_MODULES[id]}</span><span>{scan.modules[id]} 张</span></div>)}<p>共 {scan.count} 张不同图片 · {formatBytes(scan.bytes)}{scan.missing?` · ${scan.missing} 个引用缺少原图`:""}</p>{scan.missingDetails?.length>0&&<small style={{overflowWrap:"anywhere"}}>{scan.missingDetails.slice(0,3).join("、")}</small>}<small>跨模块相同图片只打包一份。导出时自动重新扫描。</small></section>}
       <label className="image-backup-attach"><input type="checkbox" disabled={blocked} checked={attached} onChange={event=>onAttach(event.target.checked)}/>随常规备份一起导出图片</label>
       <p className="menu-desc">勾选后，下方“导出备份”会加入这里选择的图片，文件会增大。</p>
       {status&&<p role="status">{status}</p>}{error&&<p className="image-backup-error" role="alert">{error}</p>}

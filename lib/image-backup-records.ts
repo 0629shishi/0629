@@ -56,7 +56,7 @@ export async function updateImageRecord(name: string, store: string, key: IDBVal
     if (!db.objectStoreNames.contains(store)) return undefined;
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(store, "readwrite"), table = tx.objectStore(store), get = table.get(key); let result: any;
-      get.onsuccess = () => { try { result = update(get.result); if (result === null) table.delete(key); else if (result !== undefined) table.put(result); } catch(error) { reject(error); tx.abort(); } };
+      get.onsuccess = () => { try { result = update(get.result); if (result === null) table.delete(key); else if (result !== undefined) { if(table.keyPath===null)table.put(result,key);else table.put(result); }; } catch(error) { reject(error); tx.abort(); } };
       tx.oncomplete = () => resolve(result); tx.onabort = tx.onerror = () => reject(tx.error || new Error("图片数据保存失败。"));
     });
   } finally { db.close(); }

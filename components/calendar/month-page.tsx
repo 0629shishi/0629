@@ -64,7 +64,7 @@ export function CalendarMonthPage({
   todayIso,
   itemsByDate,
   cycleMap,
-  ownerStrip,
+  ownerStrip,labels,
   onPickDay,
   onClose,
   onOpenTheme,
@@ -72,7 +72,7 @@ export function CalendarMonthPage({
   todayIso: string;
   itemsByDate: Map<string, CalendarScheduleItem[]>;
   cycleMap: Map<string, MenstrualDayState> | null;
-  ownerStrip: ReactNode;
+  ownerStrip: ReactNode; labels?:(day:string)=>string[];
   onPickDay: (iso: string) => void;
   onClose: () => void;
   onOpenTheme: () => void;
@@ -156,6 +156,7 @@ export function CalendarMonthPage({
                 {week.map(cell => {
                   const items = itemsByDate.get(cell.iso);
                   const mark = getChinaCalendarMark(cell.iso);
+                  const events=labels?.(cell.iso);
                   const cycle = cycleMap?.get(cell.iso) ?? null;
                   return (
                     <button
@@ -164,12 +165,12 @@ export function CalendarMonthPage({
                       className="calendar-month-cell"
                       data-today={cell.iso === todayIso ? "true" : undefined}
                       style={{ gridColumnStart: cell.weekday + 1 }}
-                      title={mark.description || undefined}
+                      title={[...(events??[]),mark.description].filter(Boolean).join(" · ")}
                       aria-label={[`${block.month + 1}月${cell.day}日`, mark.description, items?.length && `${items.length}个日程`].filter(Boolean).join("，")}
                       onClick={() => onPickDay(cell.iso)}
                     >
                       <span className="calendar-month-num">{cell.day}</span>
-                      <span className={`calendar-month-lunar${cell.lunarFirst ? " is-first" : ""}`}>{mark.label || cell.lunarLabel}</span>
+                      <span className={`calendar-month-lunar${cell.lunarFirst ? " is-first" : ""}`}>{(events ? events[0]?.slice(0,5) : mark.label) || cell.lunarLabel}</span>
                       <ChinaCalendarBadge badge={mark.badge} />
                       <span className="calendar-month-dots" aria-hidden="true">
                         {cycle ? <i className="calendar-cycle-dot" data-type={cycle.type} /> : null}
