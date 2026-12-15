@@ -7,6 +7,8 @@ import {
   plainTitle,
   clock,
   type HistoryRequest,
+  type ScanKey,
+  rememberScan,
 } from "./calendar-history";
 import {
   type CalendarMemory,
@@ -26,6 +28,7 @@ export type CalendarDraft = {
   truncated: boolean;
   rows: HistoryRequest["rows"];
   prior: HistoryRequest["prior"];
+  scanKeys?: ScanKey[];
   legacy?: boolean;
   pasted?: boolean;
   originalCount?: number;
@@ -332,6 +335,88 @@ function replyText(raw: string) {
   return clean;
 }
 
+export type ReviewEntry = {
+  kind: "new" | "tags" | "maybe";
+  targets: CalendarMemory[];
+};
+const comparable = (s?: string) => (s ?? "").normalize("NFKC").replace(/\s/g, "").toLowerCase();
+
+// All paths (fresh response, cache, legacy logs and pasted text) use this same
+// preview. Never treat a model-supplied update ID as permission to overwrite.
+export function reviewHistory(state: MemoryCalendarState, candidates: CalendarMemory[]) {
+  const hidden = new Set(state.hidden);
+  const blocked = protectedSources(state);
+  const existing = new Map(state.records.map(e => [e.id,e]));
+  const byDay = new Map<string,CalendarMemory[]>();
+  const bySource = new Map<string,CalendarMemory[]>();
+  function index(map:Map<string,CalendarMemory[]>, key:string, item:CalendarMemory) {
+    const bucket = map.get(key) ?? [];
+    bucket.push(item);
+    map.set(key,bucket);
+  }
+  const keyFor = (e:CalendarMemory, id:string)=>JSON.stringify([e.source,id]);
+  function register(item: CalendarMemory) {
+    index(byDay,item.date,item);
+    for (const ref of references(item)) index(bySource,keyFor(item,ref),item);
+  }
+  for (const e of state.records) register(e);
+  const decisions = new Map<string,ReviewEntry>();
+  const events:CalendarMemory[]=[];
+  let duplicates=0, protectedCount=0;
+  for (const item of candidates) {
+    const fingerprint = recoveryKey(item);
+    const refs = references(item);
+    const recoveredId = "recovered:" + fingerprint;
+    const prior = existing.get(item.id) ?? existing.get(recoveredId);
+    if (hidden.has(item.id) || hidden.has(recoveredId) || refs.some(id=>blocked.has(id)||blocked.has("story:"+id))
+      || (prior && (hidden.has(prior.id) || (prior.edited && recoveryKey(prior)!==fingerprint)))) {
+      protectedCount++;
+      continue;
+    }
+    const matches = new Set<CalendarMemory>();
+    if (prior) matches.add(prior);
+    for (const ref of refs) for (const e of bySource.get(keyFor(item,ref)) ?? []) matches.add(e);
+    for (const e of byDay.get(item.date) ?? []) {
+      if (comparable(e.title) === comparable(item.title) ||
+          (item.summary && comparable(e.summary) === comparable(item.summary)) ||
+          (existing.has(e.id) && (!references(e).length || !refs.length) &&
+            (e.source==="manual" || item.source==="manual"))) matches.add(e);
+    }
+    const identical = [...matches].filter(e=>recoveryKey(e)===fingerprint);
+    const exact = identical[0];
+    if (identical.some(e=>item.tags.every(t=>e.tags.includes(t)))) {duplicates++;continue;}
+    if (exact && (hidden.has(exact.id)||exact.edited && !exact.id.startsWith("recovered:"))) {
+      protectedCount++;continue;
+    }
+    const targets = [...matches].filter(e=>!hidden.has(e.id) && !references(e).some(id=>hidden.has(id)||hidden.has("story:"+id)));
+    if (matches.size && !targets.length) {protectedCount++;continue;}
+    const same = targets.filter(e=>{
+      if (!existing.has(e.id) || e.edited || !refs.length || e.source!==item.source ||
+          e.sessionId!==item.sessionId || e.date!==item.date || e.status!==item.status) return false;
+      const oldIds=references(e);
+      return refs.length===oldIds.length && refs.every(id=>oldIds.includes(id));
+    });
+    let kind:ReviewEntry["kind"]="new";
+    if (same.length===1 && (targets.length===1 || same[0]===exact)) {
+      if (item.tags.every(t=>same[0].tags.includes(t))) {duplicates++;continue;}
+      kind="tags";
+    } else if (targets.length) kind="maybe";
+    decisions.set(item.id,{kind,targets:kind==="tags"?same:targets});
+    events.push(item);
+    if(kind==="new")register(item);
+  }
+  return {events,decisions,duplicates,protectedCount};
+}
+
+// Attach tags only. Keep dates, titles, summaries, source links, display
+// choices and personal edits. Explicit confirmation is required for ambiguity.
+export function appendTags(target:CalendarMemory, item:CalendarMemory) {
+  const added=item.tags.filter(t=>!target.tags.includes(t));
+  if (!added.length) return false;
+  target.tags=[...new Set([...target.tags,...added])];
+  return true;
+}
+
 export function recoveryPreview(
   draft: CalendarDraft,
   raw: string,
@@ -346,34 +431,28 @@ export function recoveryPreview(
   }
   const report = parseHistory(draft, replyText(raw));
   const entries = new Map<string, CalendarMemory>();
-  const existing = new Set(state.records.map(recoveryKey));
-  const restored = new Set(state.records.map((r) => r.id));
-  const hidden = new Set(state.hidden);
-  let duplicates = 0,
-    skipped = 0;
+  let duplicates = 0, skipped = 0;
   function add(item?: CalendarMemory) {
-    if (!item) {
-      skipped++;
-      return;
-    }
+    if (!item) { skipped++; return; }
     const k = recoveryKey(item);
-    if (entries.has(k) || existing.has(k) || hidden.has(item.id) || hidden.has("recovered:" + k) ||
-        restored.has("recovered:" + k)) {
+    const earlier = entries.get(k);
+    if (earlier) {
+      if (earlier.source === item.source && earlier.sessionId === item.sessionId &&
+          JSON.stringify(references(earlier)) === JSON.stringify(references(item))) appendTags(earlier,item);
       duplicates++;
       return;
     }
     entries.set(k, item);
   }
   for (const item of report.events) {
-    // A manual import only appends. Never replace an older entry based on
-    // an update directive from a log, or link text pasted from a different run.
+    // Pasted text has no trustworthy connection to a local source.
     const matched =
       !onlyContent &&
       !draft.pasted &&
       raw === draft.raw &&
-      !draft.prior.some((x) => x.id === item.id) &&
+      (!draft.prior.some(x=>x.id===item.id) || state.records.some(x=>x.id===item.id)) &&
       item.tags.every((id) => tags.some((t) => t.id === id && t.sources.includes(item.source)));
-    add(matched ? item : plainRecord(item, labels));
+    add(matched ? { ...item, separate:true } : plainRecord(item, labels));
   }
   const suggestions = new Map<string, string>();
   const numbered = new Map(draft.rows.map(r => [r.index, r]));
@@ -393,13 +472,16 @@ export function recoveryPreview(
       JSON.stringify({ events: [sample], last: rows.length }));
     if (verified.events.length) suggestions.set(item.id, date);
   }
-  const events = [...entries.values()];
+  const review = reviewHistory(state,[...entries.values()]);
+  const events = review.events;
   const independent = events.filter((e) => e.source === "manual").length;
   return {
     events,
     independent,
     suggestions,
-    duplicates,
+    decisions:review.decisions,
+    protectedCount:review.protectedCount,
+    duplicates: duplicates+review.duplicates,
     skipped,
     cut: report.incomplete.length > 0 && raw.trim().length > 0 && !/([}\]]|\x60{3})$/.test(raw.trim()),
   };
@@ -482,4 +564,69 @@ export function applyRecoveryDates(
   }
   for (const { event, date } of updates) event.date = date;
   return updates.length;
+}
+
+export function canAddTags(item:CalendarMemory) {
+  return !item.edited || item.id==="recovered:"+recoveryKey(item);
+}
+
+export function commitReview(
+  data:MemoryCalendarState, before:MemoryCalendarState, draft:CalendarDraft,
+  review:ReturnType<typeof recoveryPreview>, picked:CalendarMemory[],
+  choices:Map<string,string>, history:NativeTimelineEntry[]|null,
+  activeTags:ReturnType<typeof calendarTags>, link:boolean,
+) {
+  if (JSON.stringify([data.records,data.hidden])!==JSON.stringify([before.records,before.hidden]))
+    throw Error("日历已有变化，请重新打开本地预览。未写入。");
+  const changed=history?changedSources(draft,history,data):null;
+  const known=new Set(data.records.map(recoveryKey));
+  const saved=new Map(data.records.map(e=>[e.id,e]));
+  const hidden=new Set(data.hidden);
+  let added=0, tagged=0, independent=0;
+  const stale:string[]=[];
+  for(let event of picked){
+    const decision=review.decisions.get(event.id);
+    if (!decision) throw Error("预览已变化，请重新核对。");
+    const choice=choices.get(event.id);
+    if(decision.kind==="maybe"&&!choice)continue;
+    if(event.source!=="manual" && (!changed || references(event).some(id=>changed.has(id)) ||
+        event.tags.some(id=>!activeTags.some(t=>t.id===id&&t.sources.includes(event.source))))) {
+      stale.push(event.id);
+      continue;
+    }
+    const target=decision.kind==="tags"?decision.targets[0]:
+      decision.kind==="maybe"&&choice!=="keep"?decision.targets.find(t=>t.id===choice):undefined;
+    if (decision.kind==="maybe" && choice!=="keep" && !target) throw Error("合并目标已变化，请重新核对。");
+    if (target) {
+      const original=saved.get(target.id);
+      if(!original || hidden.has(target.id))throw Error("请同时勾选要合并到的新增事件，或改为跳过。");
+      if(!canAddTags(original))
+        throw Error("手动修改过的记录受保护，请选择保留两条或跳过。");
+      if(appendTags(original,event))tagged++;
+      continue;
+    }
+    const fingerprint=recoveryKey(event);
+    if (hidden.has(event.id)||hidden.has("recovered:"+fingerprint))continue;
+    if (known.has(fingerprint)||saved.has("recovered:"+fingerprint)) {
+      if(choice!=="keep" || !decision.targets.some(t=>recoveryKey(t)===fingerprint))
+        throw Error("目标日期已有相同记录，请重新核对日期或取消勾选。");
+    }
+    if (saved.has(event.id)) {
+      if(choice!=="keep")continue;
+      // Stable alternative for the rare same-title, same-source ID collision.
+      const alternate=event.id+":"+JSON.stringify([fingerprint,[...event.tags].sort()]);
+      if(hidden.has(alternate)||saved.has(alternate))continue;
+      event={...event,id:alternate};
+    }
+    const next=event.source==="manual"?event:{...event,separate:!link};
+    data.records.push(next);
+    saved.set(next.id,next);
+    known.add(fingerprint);
+    added++;
+    if(next.source==="manual")independent++;
+  }
+  if (draft.scanKeys && changed && !stale.length) {
+    rememberScan(data,draft.rows.filter(r=>!changed.has(r.id)),draft.scanKeys);
+  }
+  return {added,tagged,independent,stale};
 }

@@ -768,7 +768,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
               <span className="menu-label">本地备份与统一导入</span>
-              <span className="menu-desc">常规包保留记录、头像、美化及记忆日历。图片与音视频可独立保存或随包导出。下方导入自动识别，先导入专项时未匹配文件暂存，导入基础数据后重试。云端设置不变。</span>
+              <span className="menu-desc">「内容应用」包含日程、生日、纪念日和节日预设。「记忆」包含日历记忆和标签。未写入的整理回复仅暂存本机。图片与音视频可独立保存或随包导出。下方导入自动识别，先导入专项时未匹配文件暂存，导入基础数据后重试。云端设置不变。</span>
             </div>
           </div>
           <input type="file" hidden aria-label="选择音视频专项 ZIP" ref={avInput} accept=".zip,.aiphone,application/zip" onChange={e=>void handleFileSelected(e.target.files?.[0],true)}/>
@@ -777,7 +777,9 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
               <span className="menu-label">导出模块</span>
-              <span className="menu-desc">已选择 {selectedExportModules.length} / {DATA_MODULES.length} 个模块；收藏可单独取消</span>
+              <span className="menu-desc">已选择 {selectedExportModules.length} / {DATA_MODULES.length} 个模块，收藏可单独取消</span>
+              {!selectedExportModules.includes("apps") && <span className="menu-desc" role="status">未选「内容应用」，本次不导出日历日程、生日、纪念日和节日预设。</span>}
+              {!selectedExportModules.includes("memory") && <span className="menu-desc" role="status">未选「记忆」，本次不导出日历记忆和标签。</span>}
             </div>
             <div className="menu-right data-inline-actions">
               <button type="button" className="ui-btn ui-btn-outline py-1 px-3 ts-12" onClick={() => setSelectedExportModules(ALL_MODULE_IDS)}>

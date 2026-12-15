@@ -5,9 +5,9 @@ import { ChevronLeft, ChevronRight, MoreHorizontal, ChevronDown, Plus, Settings2
 import { buildMenstrualDayMap, loadMenstrualConfig, loadMenstrualRecords } from "@/lib/menstrual-storage";
 import { formatIsoDate, formatMonthDay, getMonthMatrix, getWeekDates, getWeekStartIso, isSameMonth, parseIsoDate } from "@/lib/calendar-utils";
 import { loadCharacters } from "@/lib/character-storage";
-import { datedTitle, historyRequest, historyFits, parseHistory, applyHistory, references, sourceOf, storyGroups, combine, splitEvent } from "@/lib/calendar-history";
+import { datedTitle, historyRequest, historyFits, parseHistory, historyFilter, rememberScan, canToggleOriginals, displayOriginals, isNativeSummary, type ScanMode, references, sourceOf, storyGroups, combine, splitEvent } from "@/lib/calendar-history";
 import {HistoryRecovery} from "./history-recovery";
-import {draftScope,storeDraft,protectedSources,inScope,type CalendarDraft} from "@/lib/calendar-recovery";
+import {draftScope,recoveryPreview,storeDraft,protectedSources,inScope,type CalendarDraft} from "@/lib/calendar-recovery";
 import { simpleLLMCall } from "@/lib/api-helpers";
 import { resolveAuxiliaryApiConfig } from "@/lib/settings-storage";
 import { loadChatScope } from "@/lib/chat-scope-storage";
@@ -39,7 +39,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
   const [sceneLimits,setSceneLimits]=useState<Record<string,number>>({});
   const [detailLimit, setDetailLimit] = useState(50);
   const [globalTag, setGlobalTag] = useState(false);
-  const [skip, setSkip] = useState(true);
+  const [scanMode, setScanMode] = useState<ScanMode>("incremental");
   const [indexLimit,setIndexLimit]=useState(40);
   const [search, setSearch] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
@@ -104,11 +104,18 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
   const cycle = useMemo(()=>state.showCycle ? buildMenstrualDayMap(matrix[0], matrix.at(-1)!, loadMenstrualRecords(), loadMenstrualConfig()) : null,[state.showCycle,matrix]);
   const marks = (items: CalendarMemory[]) => tags.filter(t=> t.visible!==false && items.some(item=>item.status!=="cancelled" && item.tags.includes(t.id) && (t.id!=="event" || item.tags.length===1)));
   const selectedDay = byDay.get(day) ?? [];
+  const mergeOptions = active ? all.filter(i => {
+    if (i.id===active.id || i.date!==active.date || !i.sourceId || i.status!==active.status) return false;
+    if (isNativeSummary(i) && references(active).includes(i.sourceId)) return false;
+    if (active.source==="manual") return isNativeSummary(i);
+    if (isNativeSummary(active) && references(i).includes(active.sourceId!)) return false;
+    return active.sourceId && i.source===active.source && i.sessionId===active.sessionId && (i.source!=="story" || i.sessionId);
+  }) : [];
   const groups=useMemo(()=>storyGroups(selectedDay),[selectedDay]);
   const dayDetails = useMemo(()=>{
     if (!expanded) return [];
     const item=byDay.get(day)?.find(i=>i.id===expanded);
-    if (!item) return [];
+    if (!item || item.separate) return [];
     return entries.filter(e => {
       if (item.sourceIds) return item.sourceIds.includes(e.id);
       if (item.sourceId===e.id) return true;
@@ -146,10 +153,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
     const name=loadCharacters().find(c=>c.id===characterId)?.name || "";
     const protectedIds=protectedSources(state);
     setNotice("");
-    const keys=selected.map(t=>({ t, key:JSON.stringify([t.id,t.rule,t.name,t.sources,""]) }));
-    const scanned=new Map(keys.map(({t})=>[t.id,new Set(["",...t.sources].flatMap(source=>state.scans[JSON.stringify([t.id,t.rule,t.name,t.sources,source])]??[]))]));
-
-    const matches=(e:NativeTimelineEntry)=>selected.filter(t=>t.sources.includes(sourceOf(e)) && (!skip||!scanned.get(t.id)?.has(e.id)));
+    const { keys, matches } = historyFilter(state,selected,scanMode);
     try {
       const history = await loadNativeTimelineAsync(characterId, {
         appId: "chat", chatAccountId: account, timeAware:false,
@@ -180,29 +184,24 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       if(!result.content)throw new Error(result.error||"未收到结果，未重试。");
       const draft:CalendarDraft={id:crypto.randomUUID(),scope:draftScope(scope,account),at:Date.now(),raw:result.content,
         truncated:!!result.wasTruncated,rows:request.rows,prior:request.prior};
+      const report=parseHistory(draft,draft.raw,draft.truncated);
+      const complete=!report.incomplete.length&&!report.issues.length;
+      if(complete) draft.scanKeys=keys;
       let cached=true;
       try{await storeDraft(draft);}catch{cached=false;}
       if(controller.signal.aborted)return;
-      const cacheMessage=cached?"已暂存，可在本机重新解析。":"暂存失败，请在关闭页面前复制完整回复。";
-      const report=parseHistory(draft,draft.raw,draft.truncated);
-      if(report.incomplete.length||report.issues.length){
-        setLatest(draft);
-        setNotice("已请求 1 次，可能已计费。回复未能全部核对，暂未自动写入。请在下方「本地恢复」里勾选想保留的事件。未自动重试。"+cacheMessage);
-        return;
-      }
-      let written=0;
-      try{
+      const cacheMessage=cached?"已暂存，可在本机重新预览。":"暂存失败，请在关闭页面前复制完整回复。";
+      const preview=recoveryPreview(draft,draft.raw,state);
+      if (complete && !preview.events.length) {
         await updateMemoryCalendar(scope,value=>{
-          if(controller.signal.aborted||JSON.stringify(value.records)!==JSON.stringify(state.records)||JSON.stringify(value.hidden)!==JSON.stringify(state.hidden))throw new Error("记录已变更，未写入。");
-          written=applyHistory(value,report.events,draft,keys);
+          if(controller.signal.aborted || (loadChatScope().chatAccountId??null)!==account)throw Error("账号已切换。");
+          rememberScan(value,draft.rows,keys);
         });
-      }catch(error){
+        setNotice("已请求 1 次。没有需要写入的事件，跳过重复 "+preview.duplicates+" 项，保护 "+preview.protectedCount+" 项。"+cacheMessage);
+      } else {
         setLatest(draft);
-        throw new Error((error instanceof Error?error.message:"日历写入失败。")+cacheMessage);
+        setNotice("已请求 1 次，可能已计费。"+(complete?"":"部分结果未能核对。")+"请在下方预览并勾选，未确认不会写入。"+cacheMessage);
       }
-      setLatest(cached?undefined:draft);
-      setEntries(history);
-      setNotice("已整理 "+candidates.length+" 条记录，写入 "+written+" 个事件。");
     } catch (error) { if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : "整理失败。"); }
     finally { if(controller.signal.aborted)setNotice("已停止，不自动重试。"); setWorking(false); scanner.current = null; setState(loadMemoryCalendar(scope)); }
   };
@@ -282,7 +281,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
               <div className="mem-tl-bubble-body"><p className="mem-tl-bubble-text">{e.content}</p></div>
             </div>)}
             {detailLimit<dayDetails.length&&<button type="button" onClick={()=>setDetailLimit(n=>n+50)}>查看更多</button>}
-          </div>: <p>{item.title}</p>}
+          </div>: !item.summary && <p>{item.title}</p>}
         </div>}
       </article>;
     });
@@ -372,7 +371,12 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
         <small>本地扫描，确认后最多调用一次记忆总结 API。剧情只读已有摘要。只发规则、相关事件简讯和所选记录，不附完整人设。请按当前模型填写限额。</small>
         <div className="memory-calendar-pills">{eligible.map(t=><button key={t.id} type="button" disabled={working} aria-pressed={scanTags.includes(t.id)} onClick={()=>setScanTags(toggle(scanTags,t.id))}>{t.icon} {t.name}</button>)}</div>
         <div className="memory-calendar-pills">{[7,30,90,0].map(n=><button key={n} type="button" disabled={working} onClick={()=>{setDateTo(today);setDateFrom(n?addCalendarDays(today,1-n):"");}}>{n?"近 "+n+" 天":"全部"}</button>)}</div>
-        <label><input type="checkbox" checked={skip} disabled={working} onChange={e=>setSkip(e.target.checked)}/>跳过已整理的内容</label>
+        <label>整理方式<select value={scanMode} disabled={working} onChange={e=>setScanMode(e.target.value as ScanMode)}>
+          <option value="incremental">增量整理</option>
+          <option value="gaps">查漏补缺</option>
+          <option value="all">重新核对全部</option>
+        </select></label>
+        <small>{scanMode==="incremental"?"跳过已用相同标签规则扫描的原文。":scanMode==="gaps"?"只查尚未匹配所选标签的原文，包括以前扫过却漏标的内容。":"重新检查所选范围，可能消耗更多 Token。"} 写入前先预览，只新增事件或补标签，保留原有标题和概述。默认与原文分开显示。</small>
         <label>来源<select value={scanSource} disabled={working} onChange={event => setScanSource(event.target.value)}>
           <option value="">全部来源</option>{knownSources.filter(source => source !== "manual").map(source => <option value={source} key={source}>{CALENDAR_SOURCES[source]}</option>)}
         </select></label>
@@ -387,8 +391,15 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
     </div>}
     {active && <form className="memory-calendar-panel" aria-label="日历记录详情" onSubmit={event => {
       event.preventDefault();
-      const other=all.find(item=>item.id===mergeId);
-      const next=other?combine(active,other):{...active,edited:true};
+      const other=mergeOptions.find(item=>item.id===mergeId);
+      const original=all.find(item=>item.id===active.id);
+      const displayOnly=original && JSON.stringify({...original,separate:active.separate})===JSON.stringify(active);
+      const stored=state.records.find(item=>item.id===active.id);
+      const next=other ? combine(active,other) : displayOnly && stored
+        ? {...stored,separate:active.separate} : {...active,edited:true};
+      // Older manual groups reused the first raw card ID. Free it for that
+      // original when detaching the group for the first time.
+      if (next.separate && /^(story|meeting):/.test(next.id)) next.id="detached:"+next.id;
       void updateMemoryCalendar(scope,data=>{
         data.records=[...data.records.filter(item=>item.id!==active.id&&item.id!==other?.id),next];
       }).then(()=>{if(panel!=="index"){setDay(active.date);if(!all.some(r=>r.id===active.id))setNotice("日历记录已保存。");}setActive(undefined);}).catch(()=>setNotice("保存失败，请重试。"));
@@ -400,9 +411,16 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       {active.sourceId&&<details><summary>查看原文 · {references(active).length} 条</summary>
         {entries.filter(e=>references(active).includes(e.id)).map(e=><p key={e.id}>{e.content}</p>)}
       </details>}
-      {active.sourceId&&<label>合并到本条<select value={mergeId} onChange={e=>setMergeId(e.target.value)}>
+      {canToggleOriginals(active) && <>
+        <button type="button" onClick={()=>{
+          setMergeId("");
+          setActive(displayOriginals(active,!active.separate));
+        }}>{active.separate ? "合并展示原文" : "取消关联"}</button>
+        <small>{active.separate ? "事件与原文分开显示" : "事件与原文合并展示"}。保留标题、概述和全部标签，保存后生效。</small>
+      </>}
+      {!!mergeOptions.length && <label>合并到本条<select value={mergeId} onChange={e=>setMergeId(e.target.value)}>
         <option value="">不合并</option>
-        {all.filter(i=>i.id!==active.id&&i.date===active.date&&i.source===active.source&&i.sourceId&&i.sessionId===active.sessionId&&i.status===active.status&&(i.source!=="story"||i.sessionId)).map(i=><option key={i.id} value={i.id}>{i.title}</option>)}
+        {mergeOptions.map(i=><option key={i.id} value={i.id}>{i.startTime} {i.title}</option>)}
       </select></label>}
       {references(active).length>1&&<button type="button" onClick={()=>{
         if(!window.confirm("按原文拆成单条已发生记录，替换本条的标题和概述，原始记忆保留。继续吗？"))return;

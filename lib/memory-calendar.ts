@@ -25,6 +25,8 @@ export type MemoryCalendarTag = {
 export type CalendarMemory = {
   id: string; date: string; title: string; tags: string[]; source: CalendarSource; sourceId?: string;
   status: "record" | "planned" | "done" | "cancelled"; important?: boolean; edited?: boolean;
+  // Keep provenance for matching, without folding the original timeline into this card.
+  separate?: boolean;
   sourceIds?:string[]; summary?:string; startTime?:string; endTime?:string; endDate?:string; rescheduled?:boolean;
   first?: boolean; anniversary?: boolean; sessionId?: string;
   previousPlan?: { date: string; status: "planned" };
@@ -171,6 +173,10 @@ export function getCalendarRecords(scope: Scope, state: MemoryCalendarState, tim
     .map(item => [JSON.stringify([item.sourceId, item.date]), item]));
   for (const event of state.records) {
     if (event.sourceId && !(event.sourceIds??[event.sourceId]).some(id=>sourceIds.has(id)) && event.status === "record") continue;
+    if (event.separate || state.hidden.includes(event.id)) {
+      items.set(event.id, event);
+      continue;
+    }
     for(const id of event.sourceIds??[]) items.delete("story:"+id);
     const source = bySourceDate.get(JSON.stringify([event.sourceId, event.date]));
     if (source && source.id !== event.id) items.delete(source.id);

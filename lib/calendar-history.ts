@@ -434,72 +434,70 @@ function validateEvent(
   };
 }
 
-export function applyHistory(
-  state: MemoryCalendarState,
-  events: CalendarMemory[],
-  request: Request,
-  keys: { key: string; t: MemoryCalendarTag }[],
-) {
-  let count = 0;
-  const previousRecords = state.records.slice();
-  const updated = new Set<string>();
-  for (const item of events) {
-    const ids = references(item);
-    const previous =
-      previousRecords.find((r) => r.id === item.id) ??
-      previousRecords.find(
-        (r) =>
-          !updated.has(r.id) &&
-          r.date === item.date &&
-          r.sessionId === item.sessionId &&
-          r.source === item.source &&
-          references(r).some((id) => ids.includes(id)) &&
-          (r.title === item.title ||
-            (r.sourceIds?.length === ids.length &&
-              ids.every((id) => r.sourceIds?.includes(id)) &&
-              r.tags.some((t) => item.tags.includes(t)))),
-      );
-    if (
-      previous?.edited ||
-      state.hidden.includes(item.id) ||
-      (previous && state.hidden.includes(previous.id)) ||
-      ids.some(
-        (id) =>
-          state.hidden.includes(id) || state.hidden.includes("story:" + id),
-      )
-    )
-      continue;
-    count++;
-    if (previous) {
-      updated.add(previous.id);
-      const sourceIds = [...new Set([...references(previous), ...ids])];
-      Object.assign(previous, {
-        ...item,
-        id: previous.id,
-        sourceId: sourceIds[0],
-        sourceIds,
-        tags: [...new Set([...previous.tags, ...item.tags])],
-      });
-    } else state.records.push(item);
+export type ScanMode = "incremental" | "gaps" | "all";
+export type ScanKey = { key: string; tag: string };
+
+// A successful scan can have zero matches. Only a saved tag on a source
+// counts as a match, so removing a tag or declining a result never fakes one.
+export function historyFilter(state: MemoryCalendarState, selected: MemoryCalendarTag[], mode: ScanMode) {
+  const keys = selected.map(t => ({tag:t.id, key:JSON.stringify([t.id,t.rule,t.name,t.sources,""])}));
+  const scanned = new Map(selected.map(t=>[t.id, new Set(["",...t.sources].flatMap(source=>
+    state.scans[JSON.stringify([t.id,t.rule,t.name,t.sources,source])] ?? []))]));
+  const matched = new Map<string,Set<string>>();
+  if (mode === "gaps") for (const record of state.records) {
+    for (const id of references(record)) {
+      const key = JSON.stringify([record.source,id]);
+      const known = matched.get(key) ?? new Set<string>();
+      for (const tag of record.tags) known.add(tag);
+      matched.set(key,known);
+    }
   }
-  for (const { key, t } of keys) {
-    const ids = request.rows
-      .filter((r) => r.tags.includes(t.id))
-      .map((r) => r.id);
-    if (ids.length)
-      state.scans[key] = [...new Set([...(state.scans[key] ?? []), ...ids])];
+  function matches(e:NativeTimelineEntry) {
+    const source = sourceOf(e);
+    return selected.filter(t => t.sources.includes(source) && (
+      mode === "all" || (mode === "incremental" ? !scanned.get(t.id)?.has(e.id)
+        : !matched.get(JSON.stringify([source,e.id]))?.has(t.id))
+    ));
   }
-  return count;
+  return {keys, matches};
+}
+
+export function rememberScan(state:MemoryCalendarState, rows:Row[], keys:ScanKey[]) {
+  for (const { key, tag } of keys) {
+    const ids = rows.filter(r => r.tags.includes(tag)).map(r => r.id);
+    if (ids.length) state.scans[key] = [...new Set([...(state.scans[key] ?? []), ...ids])];
+  }
+}
+
+export function canToggleOriginals(item: CalendarMemory) {
+  return !!item.sourceIds?.length;
+}
+
+export function displayOriginals(item: CalendarMemory, separate: boolean): CalendarMemory {
+  if (!canToggleOriginals(item)) throw Error("没有可切换的原文。");
+  return {...item, separate};
+}
+
+export function isNativeSummary(item:CalendarMemory) {
+  return !item.sourceIds && !item.edited && (item.id.startsWith("story:") || item.id.startsWith("meeting:"));
 }
 
 // Editing the calendar never mutates the underlying conversations.
 export function combine(a: CalendarMemory, b: CalendarMemory): CalendarMemory {
   const ids = [...new Set([...references(a), ...references(b)])];
+  // A native summary already exists in the timeline. Keep the event text
+  // untouched so that linking, unlinking and relinking are reversible.
+  if (isNativeSummary(b) && !isNativeSummary(a)) {
+    return { ...a, source:a.source==="manual" ? b.source : a.source, sessionId:b.sessionId,
+      sourceId:ids[0], sourceIds:ids, separate:false, edited:true };
+  }
+  if (isNativeSummary(a) && !isNativeSummary(b)) return combine(b,a);
   const times = [a.startTime, a.endTime, b.startTime, b.endTime]
     .filter((t): t is string => !!t)
     .sort();
   return {
     ...a,
+    separate: false,
     edited: true,
     important: a.important || b.important,
     anniversary: a.anniversary || b.anniversary,
@@ -525,6 +523,7 @@ export function splitEvent(
     if (!e) throw new Error("缺少原文");
     return {
       ...item,
+      separate: false,
       id: crypto.randomUUID(),
       date: calendarDate(e.timestamp),
       startTime: clock(e.timestamp),
