@@ -21,6 +21,9 @@ async function main(){
   assert(!a.eligible(session,now));
   await c.changeConfig(x=>{x.policies.one={active:true,aware:false,allow:["chat"]};});
   assert.equal(c.awareness(scope,"2026-05-20"),"");
+  assert(!a.eligible(session,now),"old active-only setting requires review");
+  await c.changeConfig(x=>{x.policies.one={active:true,aware:true,individual:true,allow:["chat"],rules:{"520":{active:true,aware:true}}};});
+  assert.match(c.awareness(scope,"2026-05-20"),/520/);
   assert(a.eligible(session,now));
   for(const flag of ["isBlacklisted","isMuted","isGroup"])assert(!a.eligible({...session,[flag]:true},now));
   assert(!a.eligible(session,new Date(2026,4,20,2)));

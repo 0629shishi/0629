@@ -1641,10 +1641,34 @@
 .mc-scenes {background:var(--c-surface,#fff); border-radius:16px; overflow:hidden}
 .mc-scenes summary {cursor:pointer; padding:15px 12px; font-size:13px; font-weight:550}
 .mc-scenes article {border-top:1px solid #8882}
-.holiday-settings {overscroll-behavior:contain}
+.holiday-settings {overscroll-behavior:contain;box-sizing:border-box}
+.holiday-settings * {box-sizing:border-box}
+.history-rescue {overflow-wrap:anywhere;min-width:0}
 .holiday-settings header {position:sticky; top:-20px; background:var(--c-calendar-bg); padding:12px 0; z-index:1}
 .holiday-settings fieldset {min-width:0; border:0; padding:0}
 .holiday-settings summary {padding:13px 0; cursor:pointer; font-weight:600}
 .holiday-settings details {border-top:1px solid #8883; margin-top:8px}
 .holiday-settings article {padding:10px 12px; margin-bottom:6px; border-radius:14px; background:#8881}
 .holiday-times input {width:42%}
+.holiday-settings #holiday-active-cost {padding:12px 14px; border-radius:14px; background:color-mix(in srgb,#df8e37 12%,transparent); font-size:13px; line-height:1.55}
+.holiday-settings #holiday-active-cost p {margin:5px 0 0}
+.holiday-options {display:grid; grid-template-columns:auto 1fr; gap:8px 12px; margin:12px 0; font-size:13px; line-height:1.55}
+.holiday-options dt {font-weight:600}
+.holiday-options dd {margin:0}
+.history-rescue {background:color-mix(in srgb,var(--mc-tint) 7%,transparent); padding:12px; border-radius:15px; line-height:1.55}
+.history-rescue fieldset,.history-rescue {display:grid; grid-template-columns:minmax(0,1fr); gap:8px}
+.history-rescue fieldset {padding:0; margin:0; min-width:0; border:0}
+.history-rescue small {display:block; opacity:.84}
+.history-rescue textarea {display:block;width:100%;box-sizing:border-box}
+.history-row {display:flex; gap:6px}
+.history-row button:first-child {flex:1}
+.history-rescue summary {cursor:pointer; font-size:13px; padding:5px 0}
+.history-results {max-height:34dvh;overflow:auto;overscroll-behavior:contain}
+.history-results>div {padding:10px 2px;border-top:1px solid #8884}
+.holiday-presets {padding:14px; border-radius:16px; background:color-mix(in srgb, currentColor 5%,transparent); margin:6px 0 14px}
+.holiday-presets select {width:100%;margin-top:10px; color:inherit}
+.holiday-presets .preset-buttons {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:8px 0}
+.holiday-presets .preset-buttons input {flex:1 1 110px}
+.holiday-presets .preset-buttons button {font-size:13px;min-height:34px;max-width:100%;overflow-wrap:anywhere}
+.holiday-presets .preset-buttons:first-of-type button:first-child {background:#32645b;color:white}
+.holiday-settings small,.holiday-settings dd {overflow-wrap:anywhere}

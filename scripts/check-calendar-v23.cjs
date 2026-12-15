@@ -1,5 +1,14 @@
 // No outbound connections. Exercise UI confirmation, parser, real IndexedDB and the speech hook.
-const { load, mock, React, act, createRoot, tick, props, assert } = require("./helpers/component-test-env.cjs");
+const {
+  load,
+  mock,
+  React,
+  act,
+  createRoot,
+  tick,
+  props,
+  assert,
+} = require("./helpers/component-test-env.cjs");
 global.fetch = async () => {
   throw Error("unexpected request");
 };
@@ -9,16 +18,25 @@ const timeline = Array.from({ length: 2363 }, (_, i) => ({
   sourceApp: "story",
   sourceDetail: "story",
   storySessionId: i === 4 ? "second" : "first",
-  timestamp: "2026-12-12T09:" + ["06", "18", "31", "36", "40", "50"][Math.min(i, 5)] + ":00",
+  timestamp:
+    "2026-12-12T09:" +
+    ["06", "18", "31", "36", "40", "50"][Math.min(i, 5)] +
+    ":00",
   content: "[事件 (2026-12-12)] " + (i === 2 ? "坐摩天轮" : "游乐园约会"),
 }));
 let calls = 0,
   confirmations = 0,
   approve = false,
   response;
-mock("lib/character-storage.ts", { loadCharacters: () => [{ id: "demo", name: "甲", persona: "secret" }] });
-mock("lib/short-term-assembler.ts", { loadNativeTimelineAsync: async () => timeline });
-mock("lib/settings-storage.ts", { resolveAuxiliaryApiConfig: () => ({ defaultModel: "mock" }) });
+mock("lib/character-storage.ts", {
+  loadCharacters: () => [{ id: "demo", name: "甲", persona: "secret" }],
+});
+mock("lib/short-term-assembler.ts", {
+  loadNativeTimelineAsync: async () => timeline,
+});
+mock("lib/settings-storage.ts", {
+  resolveAuxiliaryApiConfig: () => ({ defaultModel: "mock" }),
+});
 mock("lib/chat-scope-storage.ts", { loadChatScope: () => ({}) });
 mock("lib/facing-map-storage.ts", { FACING_MAP_PREFIX: "map/test" });
 mock("lib/story-storage.ts", { loadStorySessions: () => [] });
@@ -59,12 +77,82 @@ async function checkCalendar() {
     status: "record",
   };
   const json = (e = event) => JSON.stringify({ last: 2363, events: [e] });
-  for (const e of [{ ids: [1, 5] }, { ids: [1, 9999] }, { tags: ["bad"] }, { quote: "没有说过" }])
-    assert.throws(() => h.historyEvents(req, json({ ...event, ...e })));
+  for (const e of [
+    { ids: [1, 5] },
+    { ids: [1, 9999] },
+    { tags: ["bad"] },
+    { quote: "没有说过" },
+  ])
+    assert.equal(
+      h.parseHistory(req, json({ ...event, ...e })).issues.length,
+      1,
+    );
+  const recovery = load("lib/calendar-recovery.ts");
+  const logs = load("lib/api-log-store.ts");
+  const id = recovery.draftScope(scope, null);
+  const repeated = JSON.stringify({
+    events: [event, ...Array(90).fill({ ...event, ids: [99999] })],
+    last: timeline.length,
+  });
+  logs.pushApiLog({
+    characterName: "整理日历记忆",
+    source: "background",
+    messages: [{ role: "user", content: req.content }],
+    rawResponse: repeated,
+  });
+  const log = logs.getApiLogs().at(-1);
+  assert.match(log.rawResponse, /日志截断/);
+  const old = recovery.legacyDraft(log, "甲", id, timeline, state);
+  assert.ok(old.truncated);
+  assert.equal(h.parseHistory(old, old.raw).events.length, 1);
+  assert.throws(() => recovery.legacyDraft(log, "乙", id, timeline, state));
+  assert.throws(() =>
+    recovery.legacyDraft(log, "甲", id, timeline.slice(1), state),
+  );
+  const mixed = h.parseHistory(
+    req,
+    JSON.stringify({
+      events: [
+        event,
+        { ...event, quote: "not present" },
+        { ...event, ids: [1, 5] },
+      ],
+      last: 2363,
+    }),
+  );
+  assert.equal(mixed.events.length, 1);
+  assert.equal(mixed.issues.length, 2);
+  assert.match(mixed.issues[0], /引文/);
+  assert.match(mixed.issues[1], /分线/);
+  const cut = h.parseHistory(
+    req,
+    '{"events":[' +
+      JSON.stringify({ ...event, summary: '摩天轮 } " ]' }) +
+      ',{"ids":[1,',
+    true,
+  );
+  assert.equal(cut.events.length, 1);
+  assert.ok(cut.incomplete.length > 0);
+  assert.equal(
+    h.parseHistory(req, '{"events":[{"ids":[1,', true).events.length,
+    0,
+  );
+  assert.equal(
+    h.parseHistory(req, json({ ...event, ids: ["1", "3"], quote: "游 乐 园" }))
+      .events.length,
+    1,
+  );
   const { MemoryCalendar } = load("components/memory/memory-calendar.tsx");
-  const render = () => React.createElement(MemoryCalendar, { ...scope, timeline: timeline.slice(0, 5) });
+  const render = () =>
+    React.createElement(MemoryCalendar, {
+      ...scope,
+      timeline: timeline.slice(0, 5),
+    });
   await act(async () => root.render(render()));
-  const find = (name) => [...document.querySelectorAll("button")].find((b) => b.textContent === name);
+  const find = (name) =>
+    [...document.querySelectorAll("button")].find(
+      (b) => b.textContent === name,
+    );
   const click = async (b) => {
     assert.ok(b);
     await act(async () => {
@@ -78,12 +166,19 @@ async function checkCalendar() {
   assert.ok(find("标签与自动识别"));
   await click(find("整理历史"));
   await click(find("💗 约会"));
-  const change = (el, value) => act(async () => props(el).onChange({ target: { value } }));
+  const change = (el, value) =>
+    act(async () => props(el).onChange({ target: { value } }));
   const [ctx, out] = document.querySelectorAll('dialog input[type="number"]');
   await change(out, "4096");
   await change(ctx, "2000");
-  await change(document.querySelectorAll('dialog input[type="date"]')[1], "2026-12-12");
-  const scan = () => click(find("扫描历史"));
+  await change(
+    document.querySelectorAll('dialog input[type="date"]')[1],
+    "2026-12-12",
+  );
+  const scan = async () => {
+    await click(find("扫描历史"));
+    for (let i = 0; i < 50 && !find("扫描历史"); i++) await act(tick);
+  };
   await scan();
   assert.equal(confirmations, 0);
   assert.equal(calls, 0);
@@ -93,7 +188,7 @@ async function checkCalendar() {
   assert.equal(calls, 0);
   approve = true;
   for (response of [
-    { content: json(), wasTruncated: true },
+    { content: repeated, wasTruncated: true },
     { content: "[]" },
     { content: null, error: "network" },
   ]) {
@@ -103,21 +198,66 @@ async function checkCalendar() {
     assert.deepEqual(cal.loadMemoryCalendar(scope).scans, {});
     assert.equal(cal.loadMemoryCalendar(scope).records.length, 0);
   }
+  const drafts = await recovery.listDrafts(id);
+  assert.equal(drafts.length, 2);
+  assert.equal(
+    (await recovery.listDrafts(recovery.draftScope(scope, "different"))).length,
+    0,
+  );
+  assert.equal(drafts[1].rows.length, 2363);
+  assert.ok(drafts[1].raw.length > 8000);
+  assert.equal(drafts[1].raw, repeated);
+  const distinct = h.parseHistory(
+    req,
+    JSON.stringify({
+      events: [event, { ...event, title: "第二件事" }],
+      last: 2363,
+    }),
+  );
+  const tempState = { ...state, records: [] };
+  h.applyHistory(tempState, distinct.events, req, []);
+  assert.equal(tempState.records.length, 2);
+  await click(find("从旧日志恢复"));
+  await click(
+    [...document.querySelectorAll("button")].find((b) =>
+      b.textContent.includes("尝试恢复"),
+    ),
+  );
+  for (let i = 0; i < 30 && !document.querySelector(".history-results"); i++)
+    await act(tick);
+  assert.ok(document.querySelector(".history-results"));
+  const box = document.querySelector(".history-results input");
+  assert.ok(!box.checked);
+  await act(async () => props(box).onChange({ target: { checked: true } }));
+  await click(find("写入所选 1 项 · 不调用 API"));
+  for (let i = 0; i < 30 && !cal.loadMemoryCalendar(scope).records.length; i++)
+    await act(tick);
+  assert.equal(cal.loadMemoryCalendar(scope).records.length, 1);
+  assert.deepEqual(cal.loadMemoryCalendar(scope).scans, {});
+  assert.equal(calls, 3);
+  await click(find("关闭预览"));
   response = { content: json() };
   await scan();
   assert.equal(calls, 4);
+  assert.equal(cal.loadMemoryCalendar(scope).records.length, 1);
   const saved = cal.loadMemoryCalendar(scope).records[0];
   assert.deepEqual(saved.sourceIds, [timeline[0].id, timeline[2].id]);
   assert.equal(saved.startTime, "09:06");
   assert.equal(saved.endTime, "09:31");
   assert.equal(h.splitEvent(saved, timeline).length, 2);
-  assert.equal(cal.recallCalendar(scope, timeline, "来坐摩天轮吧", new Set()), "");
-  assert.match(cal.recallCalendar(scope, timeline, "上次约会去了哪", new Set()), /坐摩天轮/);
+  assert.equal(
+    cal.recallCalendar(scope, timeline, "来坐摩天轮吧", new Set()),
+    "",
+  );
+  assert.match(
+    cal.recallCalendar(scope, timeline, "上次约会去了哪", new Set()),
+    /坐摩天轮/,
+  );
   await scan();
   assert.equal(calls, 4);
   await act(async () => root.render(null));
   console.log(
-    "PASS 2363 records, zero on cancel/overflow, one per confirmation, invalid/truncated/error rollback, folding, source validation and recall",
+    "PASS 2363 records, zero on cancel/overflow, one per confirmation, partial validation, full local draft and clipped legacy recovery, folding, source validation and recall",
   );
 }
 async function voice() {
@@ -137,7 +277,8 @@ async function voice() {
   mock("lib/facing-storage.ts", { changeFacingTurns: async (m) => m });
   mock("lib/media-cache-storage.ts", {
     storeMediaBlob: async () => "cache",
-    loadMediaBlob: async (ref) => (ref === "cache" ? { blob: new Blob(["saved"]) } : null),
+    loadMediaBlob: async (ref) =>
+      ref === "cache" ? { blob: new Blob(["saved"]) } : null,
   });
   const { parseFacingReplyParts } = load("lib/facing-reply-format.ts");
   const { useFacingSpeech } = load("components/facing/use-facing-speech.ts");
@@ -171,10 +312,19 @@ async function voice() {
       !!audioRef,
     );
   await act(async () => {
-    for (const text of ["（挥手）", marker, "speaker_id:xyz", '{"scene_id":"a"}']) await play(text);
+    for (const text of [
+      "（挥手）",
+      marker,
+      "speaker_id:xyz",
+      '{"scene_id":"a"}',
+    ])
+      await play(text);
     await play("不在场", "x");
     assert.equal(requests.length, 0);
-    await Promise.all([play(marker + "（挥手）早呀。"), play(marker + "（挥手）早呀。")]);
+    await Promise.all([
+      play(marker + "（挥手）早呀。"),
+      play(marker + "（挥手）早呀。"),
+    ]);
     await play(b.dialogue, "b");
     await play("我的游戏 ID 是 520。");
     await play("回放", "b", "cache");
@@ -186,7 +336,9 @@ async function voice() {
     ["我的游戏 ID 是 520。", "a"],
   ]);
   assert.equal(played.length, 4);
-  console.log("PASS dialogue, actions, internal tags, cast, concurrent playback, cached/missing replay");
+  console.log(
+    "PASS dialogue, actions, internal tags, cast, concurrent playback, cached/missing replay",
+  );
 }
 async function checks() {
   await load("lib/kv-db.ts").hydrateKvDb();
@@ -199,17 +351,59 @@ async function checks() {
     assert.equal(intro.readIntro(), mode);
   }
   const c = load("lib/calendar-occasions.ts");
-  assert.equal(c.festivalList(2026).filter((x) => x.group === "二十四节气").length, 24);
+  const base = c.policy("fresh");
+  const terms = c.festivalList(2026).filter((d) => d.group === "二十四节气");
+  assert.deepEqual(
+    terms.filter((d) => c.ruleFor(base, d.key).active).map((d) => d.name),
+    ["立春", "立夏", "立秋", "立冬", "冬至"],
+  );
+  assert.equal(base.active, false);
+  assert.equal(terms.filter((d) => c.ruleFor(base, d.key).aware).length, 5);
+  const friend = c.applyPresetTo(base, c.builtInPreset(false)),
+    lover = c.applyPresetTo(base, c.builtInPreset(true));
+  assert.equal(lover.active, false);
+  assert.equal(lover.aware, false);
+  assert.equal(c.ruleFor(lover, "七夕").active, true);
+  assert.equal(c.ruleFor(friend, "七夕").active, false);
+  const toggled = c.editRule(friend, "七夕", { active: true });
+  assert.equal(c.ruleFor(toggled, "七夕").aware, true);
+  assert.equal(
+    c.ruleFor(c.editRule(toggled, "七夕", { active: false }), "七夕").aware,
+    true,
+  );
+  assert.equal(
+    c.ruleFor(c.editRule(toggled, "七夕", { aware: false }), "七夕").active,
+    false,
+  );
+  const template = c.copyPreset({
+    ...toggled,
+    active: true,
+    aware: true,
+    allowSilence: false,
+  });
+  template.rules["七夕"].active = false;
+  assert.equal(toggled.rules["七夕"].active, true);
+  assert.equal(template.active, false);
+  assert.equal(template.allowSilence, false);
+  assert.equal(
+    c.festivalList(2026).filter((x) => x.group === "二十四节气").length,
+    24,
+  );
   await c.changeConfig((x) => {
     x.policies.global = {
       active: true,
       aware: true,
       allow: ["chat"],
       individual: true,
-      rules: { 七夕: { active: true, from: "12:00", to: "14:00" }, 冬至: { aware: true, active: false } },
+      rules: {
+        七夕: { active: true, from: "12:00", to: "14:00" },
+        冬至: { aware: true, active: false },
+      },
     };
   });
-  assert.deepEqual(c.todayNames(scope, "2026-08-19", "active", "12:10"), ["七夕"]);
+  assert.deepEqual(c.todayNames(scope, "2026-08-19", "active", "12:10"), [
+    "七夕",
+  ]);
   assert.deepEqual(c.todayNames(scope, "2026-08-19", "active", "14:00"), []);
   assert.deepEqual(c.todayNames(scope, "2026-12-22", "active", "12:00"), []);
   assert.match(c.awareness(scope, "2026-12-22"), /冬至/);
@@ -217,7 +411,9 @@ async function checks() {
     x.policies.demo = { active: false, aware: false, allow: ["chat"] };
   });
   assert.deepEqual(c.todayNames(scope, "2026-08-19", "active", "12:10"), []);
-  console.log("PASS intro preferences, individual holidays, solar terms, time windows, overrides");
+  console.log(
+    "PASS intro preferences, holiday presets, opt-in linkage, individual holidays, solar terms, time windows, overrides",
+  );
   await checkCalendar();
   await voice();
   await act(async () => root.unmount());

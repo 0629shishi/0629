@@ -5,7 +5,9 @@ import { ChevronLeft, ChevronRight, MoreHorizontal, ChevronDown, Plus, Settings2
 import { buildMenstrualDayMap, loadMenstrualConfig, loadMenstrualRecords } from "@/lib/menstrual-storage";
 import { formatIsoDate, formatMonthDay, getMonthMatrix, getWeekDates, getWeekStartIso, isSameMonth, parseIsoDate } from "@/lib/calendar-utils";
 import { loadCharacters } from "@/lib/character-storage";
-import { historyRequest, historyFits, historyEvents, applyHistory, references, sourceOf, storyGroups, combine, splitEvent } from "@/lib/calendar-history";
+import { historyRequest, historyFits, parseHistory, applyHistory, references, sourceOf, storyGroups, combine, splitEvent } from "@/lib/calendar-history";
+import {HistoryRecovery} from "./history-recovery";
+import {draftScope,storeDraft,protectedSources,inScope,type CalendarDraft} from "@/lib/calendar-recovery";
 import { simpleLLMCall } from "@/lib/api-helpers";
 import { resolveAuxiliaryApiConfig } from "@/lib/settings-storage";
 import { loadChatScope } from "@/lib/chat-scope-storage";
@@ -54,6 +56,8 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState(today);
   const [scanSource, setScanSource] = useState("");
+  const [latest,setLatest]=useState<CalendarDraft>();
+  const account=loadChatScope().chatAccountId??null;
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState("");
   const scanner = useRef<AbortController | null>(null);
@@ -140,11 +144,11 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
     scanner.current = controller;
     setWorking(true);
     const name=loadCharacters().find(c=>c.id===characterId)?.name || "";
-    const protectedIds=new Set([...state.hidden,...state.records.filter(r=>r.edited||state.hidden.includes(r.id)).flatMap(references)]);
+    const protectedIds=protectedSources(state);
     setNotice("");
     const keys=selected.map(t=>({ t, key:JSON.stringify([t.id,t.rule,t.name,t.sources,""]) }));
     const scanned=new Map(keys.map(({t})=>[t.id,new Set(["",...t.sources].flatMap(source=>state.scans[JSON.stringify([t.id,t.rule,t.name,t.sources,source])]??[]))]));
-    const account=loadChatScope().chatAccountId??null;
+
     const matches=(e:NativeTimelineEntry)=>selected.filter(t=>t.sources.includes(sourceOf(e)) && (!skip||!scanned.get(t.id)?.has(e.id)));
     try {
       const history = await loadNativeTimelineAsync(characterId, {
@@ -152,8 +156,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
         signal: controller.signal,
       });
       const candidates = history.filter(entry => {
-        if((entry.sourceApp==="facing"||entry.sourceApp==="story"&&entry.facingIdentityId) && (entry.facingIdentityId??null)!==(identityId??null))return false;
-        if(entry.sourceApp==="chat"&&(entry.chatAccountId??null)!==account)return false;
+        if(!inScope(entry,scope,account))return false;
         if(protectedIds.has(entry.id)||protectedIds.has("story:"+entry.id)||!entry.content.trim())return false;
         const date = calendarDate(entry.timestamp);
         return date && (!dateFrom || date >= dateFrom) && (!dateTo || date <= dateTo)
@@ -174,13 +177,31 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       const result=await simpleLLMCall(api,[{role:"user",content:request.content}],{signal:controller.signal,label:"整理日历记忆",max_tokens:output});
       if(controller.signal.aborted)return;
       if(!result.content)throw new Error(result.error||"未收到结果，未重试。");
-      const events=historyEvents(request,result.content,result.wasTruncated);
-      await updateMemoryCalendar(scope,value=>{
-        if(controller.signal.aborted||JSON.stringify(value.records)!==JSON.stringify(state.records)||JSON.stringify(value.hidden)!==JSON.stringify(state.hidden))throw new Error("记录已变更，未写入。");
-        applyHistory(value,events,request,keys);
-      });
+      const draft:CalendarDraft={id:crypto.randomUUID(),scope:draftScope(scope,account),at:Date.now(),raw:result.content,
+        truncated:!!result.wasTruncated,rows:request.rows,prior:request.prior};
+      let cached=true;
+      try{await storeDraft(draft);}catch{cached=false;}
+      if(controller.signal.aborted)return;
+      const cacheMessage=cached?"已暂存，可在本机重新解析。":"暂存失败，请在关闭页面前复制完整回复。";
+      const report=parseHistory(draft,draft.raw,draft.truncated);
+      if(report.incomplete.length||report.issues.length){
+        setLatest(draft);
+        setNotice("已请求 1 次，可能已计费。可核对 "+report.events.length+" 项，异常 "+report.issues.length+" 项。"+(report.incomplete[0]??"")+"请在下方核对结果。未自动重试。"+cacheMessage);
+        return;
+      }
+      let written=0;
+      try{
+        await updateMemoryCalendar(scope,value=>{
+          if(controller.signal.aborted||JSON.stringify(value.records)!==JSON.stringify(state.records)||JSON.stringify(value.hidden)!==JSON.stringify(state.hidden))throw new Error("记录已变更，未写入。");
+          written=applyHistory(value,report.events,draft,keys);
+        });
+      }catch(error){
+        setLatest(draft);
+        throw new Error((error instanceof Error?error.message:"日历写入失败。")+cacheMessage);
+      }
+      setLatest(cached?undefined:draft);
       setEntries(history);
-      setNotice("已整理 "+candidates.length+" 条记录，识别 "+events.length+" 个事件。");
+      setNotice("已整理 "+candidates.length+" 条记录，写入 "+written+" 个事件。"+cacheMessage);
     } catch (error) { if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : "整理失败。"); }
     finally { if(controller.signal.aborted)setNotice("已停止，不自动重试。"); setWorking(false); scanner.current = null; setState(loadMemoryCalendar(scope)); }
   };
@@ -345,6 +366,9 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
         </>}
       </>}
       {panel === "scan" && <>
+        {notice&&<p role="status">{notice}</p>}
+        <HistoryRecovery key={draftScope(scope,account)} account={account} scope={scope} busy={working} latest={latest} clear={()=>setLatest(undefined)} refresh={setEntries}/>
+        <strong>新请求 · 可能计费</strong>
         <small>本地扫描，确认后最多调用一次记忆总结 API。剧情只读已有摘要。只发规则、相关事件简讯和所选记录，不附完整人设。请按当前模型填写限额。</small>
         <div className="memory-calendar-pills">{eligible.map(t=><button key={t.id} type="button" disabled={working} aria-pressed={scanTags.includes(t.id)} onClick={()=>setScanTags(toggle(scanTags,t.id))}>{t.icon} {t.name}</button>)}</div>
         <div className="memory-calendar-pills">{[7,30,90,0].map(n=><button key={n} type="button" disabled={working} onClick={()=>{setDateTo(today);setDateFrom(n?addCalendarDays(today,1-n):"");}}>{n?"近 "+n+" 天":"全部"}</button>)}</div>
@@ -358,7 +382,6 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
         <label>输出上限（Token）<input type="number" min="1" disabled={working} placeholder="按模型和预算填写" value={outputLimit} onChange={e=>setOutputLimit(e.target.value)}/></label>
         {working ? <button type="button" onClick={() => scanner.current?.abort()}>停止整理</button>
           : <button type="button" disabled={!scanTags.length || (!!dateFrom && !!dateTo && dateFrom > dateTo)} onClick={() => void scan()}>扫描历史</button>}
-        {notice && <p role="status">{notice}</p>}
       </>}
     </div>}
     {active && <form className="memory-calendar-panel" aria-label="日历记录详情" onSubmit={event => {

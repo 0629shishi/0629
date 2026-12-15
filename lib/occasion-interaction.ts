@@ -60,8 +60,11 @@ async function run(){
     if(!current||!eligible(current,new Date())||current.contactId!==id||current.chatAccountId!==session.chatAccountId||
       (resolveChatAccountUserIdentity(current.chatAccountId,id)?.id??null)!==scope.identityId||
       !authorized()||!allowed.every(a=>policy(id).allow.includes(a)))return;
+    const instruction=policy(id).allowSilence===false
+      ? '必须选一种可用互动，不得沉默。只返回 JSON {"action":"所选方式","text":"内容"}。'
+      : '自主选择一种互动或沉默。只返回 JSON {"action":"所选方式或silent","text":"内容"}。';
     const raw=await sendLLMRequest(api,null,[
-      {role:"system",content:"你是"+character.name+"。"+character.persona+"\n今天是"+day+"。根据性格和关系，自主选择一种互动或沉默。只返回 JSON {\"action\":\"silent\",\"text\":\"\"}。可选："+allowed.map(a=>a+"="+permissions[a]).join("、")+"。礼物卡片只写礼物名，面对面送礼写送礼动作与台词，邀请写见面内容。朋友圈不透露他人隐私。"},
+      {role:"system",content:"你是"+character.name+"。"+character.persona+"\n今天是"+day+"。根据性格和关系，"+instruction+"可选："+allowed.map(a=>a+"="+permissions[a]).join("、")+"。礼物卡片只写礼物名，面对面送礼写送礼动作与台词，邀请写见面内容。朋友圈不透露他人隐私。"},
       {role:"user",content:JSON.stringify({对象:identity?.name||"用户",日历:names})}
     ],[],{characterName:character.name},{appId:"calendar",appTags:["calendar"]});
     const choice=decision(raw,allowed);
