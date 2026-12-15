@@ -65,7 +65,31 @@ async function main(){
   const pack=await av.exportAv(av.allAv);
   assert.equal(pack.scan.count,1);
   assert((await backup.readBackupManifest(pack.blob)).avPackage);
+  const holidayKey="ai_phone_occasions_v1";
+  const template={id:"custom",name:"自定义",settings:c.copyPreset(c.builtInPreset(true).settings)};
+  const sample={presets:[template],policies:{global:c.applyPresetTo(c.policy("global"),template)},dates:{u:[{id:"birthday",kind:"生日",date:"2026-08-01",title:"生日"}]}};
+  await kv.kvSetAsync(holidayKey,JSON.stringify(sample));
   const base=await backup.createBackupBlob(["chat","apps"],{separateAv:true,separateContentImages:true});
+  const archived=(await backup.readBackupBlob(base.blob)).modules.flatMap(m=>m.sources)
+    .filter(s=>s.type==="kv").flatMap(s=>s.records).find(r=>r.key===holidayKey);
+  assert.deepEqual(JSON.parse(archived.value),JSON.parse(JSON.stringify(sample)));
+  for (const local of [true,false]) for (const overwrite of [true,false]) {
+    const other={...template,id:"local",name:"本机"};
+    for (const presets of [[],[other,{...template,name:"本机同编号"}]]) {
+      await kv.kvSetAsync(holidayKey,JSON.stringify({presets,policies:{one:other.settings},dates:{u:[{id:"localday"}]}}));
+      const restore=()=>source.importSource({type:"kv",records:[archived]},overwrite,undefined,undefined,local);
+      await restore();
+      await restore();
+      const restored=c.config();
+      assert.equal(restored.presets.length,presets.length||1);
+      assert.equal(restored.presets.find(p=>p.id==="custom").name,overwrite||!presets.length?"自定义":"本机同编号");
+      if(presets.length)assert.deepEqual(restored.presets.find(p=>p.id==="local"),JSON.parse(JSON.stringify(other)));
+      assert.equal(restored.policies.global.appliedPresetId,template.id);
+      assert(restored.policies.one);
+      assert.deepEqual(restored.dates.u.map(d=>d.id),["localday","birthday"]);
+    }
+  }
+  console.log("PASS holiday preset archive, local/cloud import, repeated merges and overwrite");
   const combined=await backup.createBackupBlob(["chat","apps"],{separateAv:true,avPackage:av.allAv});
   const preview=await backup.readBackupManifest(combined.blob,true);
   assert.deepEqual(preview.avCounts,{voice:1,music:1});

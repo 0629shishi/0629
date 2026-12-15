@@ -622,6 +622,9 @@ function localValue(key:string,before:string,after:string,overwrite:boolean){
       for(const field of ["records","tags"])result[field]=merge(a[field],b[field]);
       result.hidden=[...new Set([...(Array.isArray(a.hidden)?a.hidden:[]),...(Array.isArray(b.hidden)?b.hidden:[])])];
     }else if(key==="ai_phone_occasions_v1"){
+      // Both local and cloud archives store all holiday templates under one key.
+      // Preserve unmatched IDs even when an empty template list already exists.
+      result.presets=merge(a.presets,b.presets);
       const left=a.dates as any,right=b.dates as any;
       result.dates=Object.fromEntries(Object.keys({...left,...right}).map(id=>[id,merge(left?.[id],right?.[id])]));
       result.policies=overwrite?{...a.policies as any,...b.policies as any}:{...b.policies as any,...a.policies as any};
@@ -682,14 +685,15 @@ export async function importSource(
           result.added += 1;
           continue;
         }
-        const combined=local?localValue(record.key,existing,incoming,overwrite):null;
+        const mergeCalendar = local || record.key === "ai_phone_occasions_v1";
+        const combined = mergeCalendar ? localValue(record.key,existing,incoming,overwrite) : null;
         if(combined===existing){result.skipped++;continue;}
         if (overwrite) {
           await kvSetAsync(record.key, combined??incoming);
           result.overwritten += 1;
           continue;
         }
-        const merged = local ? combined ?? tryReplaceEmptyJsonValue(existing,incoming) : tryMergeJsonArrayByKey(existing, incoming)
+        const merged = mergeCalendar ? combined ?? tryReplaceEmptyJsonValue(existing,incoming) : tryMergeJsonArrayByKey(existing, incoming)
           ?? tryReplaceEmptyJsonValue(existing, incoming);
         if (!merged) {
           result.skipped += 1;

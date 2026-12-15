@@ -101,6 +101,58 @@ async function checkCalendar() {
       1,
     );
   const recovery = load("lib/calendar-recovery.ts");
+  // Six original summaries stay a single foldable group across display changes.
+  {
+    const six = timeline.slice(0,6).map(e=>({...e,storySessionId:"first"}));
+    const custom = {...tags[0],id:"park",name:"游乐园",rule:"去了游乐园"};
+    const options = [...tags,custom];
+    const data = structuredClone({...state,tags:[custom]});
+    const filter = h.historyFilter(data,options,"incremental");
+    const request = h.historyRequest(six,options,filter.matches,data,"甲");
+    const sample = {...event,ids:[1,2,3,4,5,6]};
+    const draft = {...request,scanKeys:filter.keys,raw:JSON.stringify({events:[sample],last:6})};
+    const preview = recovery.recoveryPreview(draft,draft.raw,data);
+    assert.equal(data.records.length,0);
+    const commit = (d,r)=>recovery.commitReview(data,structuredClone(data),d,r,r.events,new Map(),six,options,false);
+    assert.equal(commit(draft,preview).added,1);
+    assert.equal(h.historyFilter(data,options,"incremental").matches(six[0]).length,0);
+    const gaps=h.historyFilter(data,options,"gaps");
+    assert.deepEqual(gaps.matches(six[0]),[custom]);
+    const second = {...h.historyRequest(six,options,gaps.matches,data,"甲"),scanKeys:gaps.keys,
+      raw:JSON.stringify({events:[{...sample,title:"游乐园之行",summary:"一天的游玩",tags:["park"]}],last:6})};
+    const before = structuredClone(data.records[0]);
+    const review = recovery.recoveryPreview(second,second.raw,data);
+    assert.equal(review.decisions.get(review.events[0].id).kind,"tags");
+    assert.equal(commit(second,review).tagged,1);
+    assert.deepEqual(data.records,[{...before,tags:["date","park"]}]);
+    assert.equal(recovery.recoveryPreview(second,second.raw,data).duplicates,1);
+    assert.equal(h.historyFilter(data,options,"gaps").matches(six[0]).length,0);
+    assert.equal(h.historyFilter(data,options,"all").matches(six[0]).length,2);
+    const card=structuredClone(data.records[0]);
+    const list=()=>cal.getCalendarRecords(scope,data,six);
+    assert.equal(card.separate,true);
+    const original=cal.getCalendarRecords(scope,state,six);
+    for(let k=0;k<2;k++) {
+      assert.deepEqual(h.storyGroups(list()).map(g=>g.length),[6,1]);
+      data.records[0]=h.displayOriginals(data.records[0],false);
+      assert.equal(list().length,1);
+      data.records[0]=h.displayOriginals(data.records[0],true);
+      assert.deepEqual(list(),[...original,card]);
+    }
+    assert.equal(h.splitEvent(card,six).length,6);
+    assert.deepEqual(recovery.reviewHistory({...data,records:[{...card,edited:true}]},[before]).protectedCount,1);
+    assert.equal(recovery.reviewHistory({...data,hidden:[card.id]},[before]).protectedCount,1);
+    const ambiguous={...card,id:"partial",sourceIds:[six[0].id],tags:["trip"],title:"另一个标题"};
+    const maybe=recovery.reviewHistory(data,[ambiguous]);
+    assert.equal(maybe.decisions.get(ambiguous.id).kind,"maybe");
+    assert.equal(commit(request,maybe).added,0);
+    assert.deepEqual(data.records,[card]);
+    assert.throws(()=>recovery.commitReview(data,state,request,maybe,[ambiguous],new Map(),six,options,false),/日历已有变化/);
+    const merge=recovery.commitReview(data,structuredClone(data),request,maybe,[ambiguous],new Map([[ambiguous.id,card.id]]),six,cal.calendarTags(data),false);
+    assert.equal(merge.tagged,1);
+    assert.deepEqual(data.records,[{...card,tags:["date","park","trip"]}]);
+    console.log("PASS six summaries, separate, relink, detach, split, missing tags, repeat, protection and explicit merge");
+  }
   const crossed = h.historyRequest([
     timeline[0], {...timeline[2], timestamp:"2026-12-13T00:05:00"},
   ], tags, () => tags, state, "甲");
@@ -473,7 +525,10 @@ async function checkCalendar() {
     }),
   );
   const tempState = { ...state, records: [] };
-  h.applyHistory(tempState, distinct.events, req, []);
+  const distinctReview = recovery.reviewHistory(tempState, distinct.events);
+  const choice = new Map([[distinct.events[1].id, "keep"]]);
+  assert.equal(distinctReview.decisions.get(distinct.events[1].id).kind, "maybe");
+  recovery.commitReview(tempState, state, req, distinctReview, distinct.events, choice, timeline, tags, false);
   assert.equal(tempState.records.length, 2);
   await click(find("从旧日志恢复"));
   await click(
@@ -543,7 +598,11 @@ async function checkCalendar() {
     /独立记忆/,
   );
   assert.equal(cal.loadMemoryCalendar(scope).records.length, 1);
-  await click(find("全选可补回的事件"));
+  const conflict = document.querySelector(".history-results select");
+  assert.ok(conflict);
+  assert.equal(props(conflict).value, "");
+  assert.ok(!find("全选可补回的事件"));
+  await change(conflict, "keep");
   await click(find("写入所选 1 项 · 不调用 API"));
   for (
     let i = 0;

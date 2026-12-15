@@ -17,9 +17,9 @@ import {
   deleteDraft,
   legacyDraft,
   inScope,
-  changedSources,
+  commitReview,
+  canAddTags,
   recoveryPreview,
-  recoveryKey,
   type CalendarDraft,
 } from "@/lib/calendar-recovery";
 
@@ -46,6 +46,8 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
   const [hints, setHints] = useState(new Map<string, DateEvidence>());
   const [dates, setDates] = useState(new Map<string, string>());
   const [revision, reload] = useState(0);
+  const [link, setLink] = useState(false);
+  const [choices, setChoices] = useState(new Map<string,string>());
   const [onlyContent, only] = useState(false);
   const [pasted, paste] = useState("");
   const [limit, more] = useState(40);
@@ -83,6 +85,8 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
     select([]);
     notice("");
     only(false);
+    setLink(false);
+    setChoices(new Map());
     more(40);
     if (page !== "paste" && !item?.pasted) paste("");
   }
@@ -179,71 +183,39 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
       if (!date || calendarDate(date) !== date) throw Error("请先填写「" + e.title + "」的日期。");
       return { ...e, date };
     });
-    const needsSource = pick.some((e) => e.source !== "manual");
+    const needsSource = !!draft.scanKeys || pick.some((e) => e.source !== "manual");
     const history = needsSource ? await current().catch(() => null) : null;
     checkAccount();
-    let linked = 0,
-      independent = 0,
-      stale = 0;
-    const stillPending: string[] = [];
+    let result: ReturnType<typeof commitReview> = {added:0,tagged:0,independent:0,stale:[]};
     await updateMemoryCalendar(scope, (data) => {
       checkAccount();
-      const changed = history ? changedSources(draft, history, data) : null;
-      const known = new Set(data.records.map(recoveryKey));
-      const protectedIds = new Set([...data.hidden, ...data.records.map((r) => r.id)]);
-      const activeTags = calendarTags(loadMemoryCalendar(scope));
-      for (const event of pick) {
-        const fingerprint = recoveryKey(event);
-        if (
-          known.has(fingerprint) ||
-          protectedIds.has(event.id) ||
-          protectedIds.has("recovered:" + fingerprint)
-        )
-          continue;
-        if (event.source !== "manual") {
-          if (
-            !changed ||
-            references(event).some((id) => changed.has(id)) ||
-            event.tags.some((id) => !activeTags.some((t) => t.id === id && t.sources.includes(event.source)))
-          ) {
-            stale++;
-            stillPending.push(event.id);
-            continue;
-          }
-          linked++;
-        } else independent++;
-        // Restoration never edits old memories or marks the original range scanned.
-        data.records.push(event);
-        known.add(fingerprint);
-        protectedIds.add(event.id);
-      }
+      result = commitReview(data, state, draft, report, pick, choices, history, calendarTags(loadMemoryCalendar(scope)), link);
     });
     if (history) refresh(history);
-    const skipped = pick.length - linked - independent - stale;
-    reload((n) => n + 1);
-    select(stillPending);
-    notice(
-      "已补回 " +
-        (linked + independent) +
-        " 项，其中独立记忆 " +
-        independent +
-        " 项。" +
-        (skipped ? "跳过 " + skipped + " 项重复记录。" : "") +
-        (stale ? stale + " 项原文有变化，可勾选「只保存内容」后再补回。" : "") +
-        "未调用 API。" +
-        (independent && !state.sources.includes("manual")
-          ? "如需查看，请在日历记忆设置的「显示来源」勾选「手动」。"
-          : ""),
-    );
+    reload(n => n + 1);
+    select([]);
+    setChoices(new Map());
+    setDates(new Map());
+    notice("已补回 " + result.added + " 项，补充标签 " + result.tagged + " 项。" +
+      (result.stale.length ? result.stale.length + " 项原文或标签已变化，未写入。请重新核对。" : "") +
+      "未调用 API。" + (result.independent && !state.sources.includes("manual")
+        ? "如需查看，请在日历记忆设置的「显示来源」勾选「手动」。" : ""));
   }
   useEffect(() => {
     if (fold.current?.open && (draft || message)) fold.current.scrollIntoView?.({ block: "start" });
   }, [draft, message]);
   const all = report?.events ?? [];
   const picked = new Set(selected);
+  const safe = all.filter(e => report?.decisions.get(e.id)?.kind !== "maybe");
+  const additions = safe.filter(e => report?.decisions.get(e.id)?.kind === "new");
+  const allSafe = safe.length > 0 && safe.every(e => picked.has(e.id));
+  function choose(id: string, value: string) {
+    setChoices(prev => new Map(prev).set(id, value));
+    select(prev => value ? [...new Set([...prev,id])] : prev.filter(v=>v!==id));
+  }
   return (
     <details ref={fold} className="history-rescue">
-      <summary>本地恢复 · 不调用 API</summary>
+      <summary>{draft?.scanKeys ? "整理结果预览" : "本地恢复"} · 不调用 API</summary>
       {message && <p role="status">{message}</p>}
       {!draft && mode === "home" && (
         <small>不用复制聊天记录。选择之前的整理时间，勾选想保留的事件即可。</small>
@@ -390,13 +362,12 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                 只提取完整的事件，不会重新生成。
               </small>
             )}
-            {!message && report.duplicates > 0 && (
-              <small>已跳过 {report.duplicates} 项重复或隐藏的记录。</small>
-            )}
+            <small>新增 {additions.length} · 补标签 {safe.length-additions.length} · 疑似重复 {all.length-safe.length} · 跳过重复 {report.duplicates} · 保护 {report.protectedCount}</small>
+            {all.length > safe.length && <small>疑似重复默认跳过，需逐项选择。合并只补充缺少的标签，保留原日期、标题和摘要。</small>}
             {report.skipped > 0 && <small>有 {report.skipped} 项缺少有效的日期或标题，暂时无法补回。</small>}
             {!all.length && !message && (
               <p>
-                {report.duplicates
+                {report.duplicates || report.protectedCount
                   ? "没有其他可补回的事件。"
                   : "这份回复里没有读到完整的事件。可以换一条旧日志，或粘贴模型返回的结果。"}
               </p>
@@ -411,6 +382,14 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                     独立记忆会保留日期、标题、摘要和可识别的标签，不能展开查看原聊天。原记录不变。
                   </small>
                 )}
+                {!onlyContent && all.some(e => e.source !== "manual" && report.decisions.get(e.id)?.kind !== "tags") && (
+                  <label>
+                    <input type="checkbox" checked={link} onChange={e=>setLink(e.target.checked)} />
+                    关联原文，合并展示
+                  </label>
+                )}
+                {!draft.pasted && !onlyContent && all.length > report.independent &&
+                  <small>默认分开显示，保留原文编号用于查重。之后可以在事件详情合并展示或取消关联。</small>}
                 {!draft.pasted && (onlyContent || all.length > report.independent) && (
                   <label>
                     <input
@@ -418,46 +397,59 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                       checked={onlyContent}
                       onChange={(e) => {
                         only(e.target.checked);
+                        setLink(false);
+                        setChoices(new Map());
                         setDates(new Map());
                         select([]);
                         notice("");
                       }}
                     />
-                    只保存内容，不关联原文
+                    只保存内容，不保留原文编号（无法按原文查重）
                   </label>
                 )}
-                <button
+                {!!safe.length && <button
                   type="button"
-                  onClick={() => select(picked.size === all.length ? [] : all.map((e) => e.id))}
+                  onClick={() => select(all.filter(e=>report.decisions.get(e.id)?.kind==="maybe" ? picked.has(e.id) : !allSafe).map(e=>e.id))}
                 >
-                  {picked.size === all.length ? "取消全选" : "全选可补回的事件"}
-                </button>
+                  {allSafe ? "取消全选" : safe.length===all.length ? "全选可补回的事件" : "全选新增和补标签"}
+                </button>}
                 <div className="history-results">
-                  {all.slice(0, limit).map((e) => (
-                    <div key={e.id}>
+                  {all.slice(0, limit).map((e) => {
+                    const {kind,targets} = report.decisions.get(e.id)!;
+                    const adding = kind === "tags";
+                    const names = e.tags.filter(id=>!adding || !targets[0].tags.includes(id)).map(id=>tags.get(id)??id);
+                    return <div key={e.id}>
                       <label>
-                        <input
+                        {kind !== "maybe" && <input
                           type="checkbox"
                           checked={picked.has(e.id)}
-                          onChange={() =>
-                            select(
-                              picked.has(e.id) ? selected.filter((id) => id !== e.id) : [...selected, e.id],
-                            )
-                          }
-                        />
-                        {datedTitle({ ...e, date: dates.get(e.id) || e.date })}
+                          onChange={() => select(picked.has(e.id) ? selected.filter(id=>id!==e.id) : [...selected,e.id])}
+                        />}
+                        {kind==="maybe" ? "疑似重复" : adding ? "补标签" : "新增"} · {datedTitle({ ...e, date: dates.get(e.id) || e.date })}
                       </label>
                       <small>
-                        {e.source === "manual" ? "独立记忆" : "已关联原文"} ·{" "}
-                        {e.tags.map((id) => tags.get(id) ?? id).join("、")}
+                        {adding ? "仅补到「"+targets[0].title+"」" : e.source === "manual" ? "独立记忆" : link ? "关联展示" : "分开显示"} · {names.join("、")}
                       </small>
+                      {kind==="maybe" && <>
+                        <select aria-label={"处理疑似重复 "+e.title} value={choices.get(e.id)??""}
+                          onChange={ev=>choose(e.id,ev.target.value)}>
+                          <option value="">跳过</option>
+                          {targets.map(t=><option key={t.id} value={t.id} disabled={!canAddTags(t)}>
+                            {canAddTags(t)?"合并到":"已保护"} · {datedTitle(t)}
+                          </option>)}
+                          <option value="keep">保留两条</option>
+                        </select>
+                        <details><summary>对照已有事件（{targets.length}）</summary>
+                          {targets.map(t=><p key={t.id}>{datedTitle(t)} · {t.tags.map(id=>tags.get(id)??id).join("、")}<br/>{t.summary}</p>)}
+                        </details>
+                      </>}
                       {e.summary && <p>{e.summary}</p>}
                       {report.suggestions.has(e.id) && (
                         <button type="button" onClick={() => changeDate(e.id, e.date, report.suggestions.get(e.id)!)}>
                           模型日期 {e.date} · 选用原文日期 {report.suggestions.get(e.id)}
                         </button>
                       )}
-                      {e.source === "manual" && (
+                      {e.source === "manual" && (!choices.get(e.id) || choices.get(e.id)==="keep") && (
                         <label>日期待核对<input type="date" aria-label={"补回日期 " + e.title}
                           value={dates.get(e.id) ?? e.date}
                           onChange={ev => changeDate(e.id, e.date, ev.target.value)} /></label>
@@ -474,8 +466,8 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                             ))}
                         </details>
                       )}
-                    </div>
-                  ))}
+                    </div>;
+                  })}
                   {all.length > limit && (
                     <button type="button" onClick={() => more((n) => n + 40)}>
                       显示更多
