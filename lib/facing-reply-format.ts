@@ -1,3 +1,4 @@
+import {cleanFacingText} from "./facing-safe-text";
 import {splitVisibleCallActions} from "./call-action-text";
 
 export const FACING_REPLY_FORMATS = {
@@ -101,8 +102,9 @@ export function normalizeFacingSegments(value: unknown, notation?: FacingDialogu
   if(!Array.isArray(value))return [];
   return value.flatMap((part):FacingSegment[]=>{
     if(!part||typeof part!=="object"||typeof part.text!=="string"||!part.text.trim())return [];
-    if(part.type==="action")return [{type:"action",text:actionText(part.text)}];
-    if(part.type==="dialogue")return splitDialogue(part.text,notation);
+    const text=cleanFacingText(part.text); if(!text)return [];
+    if(part.type==="action")return [{type:"action",text:actionText(text)}];
+    if(part.type==="dialogue")return splitDialogue(text,notation);
     return [];
   });
 }
@@ -111,8 +113,8 @@ export function summarizeFacingSegments(parts: FacingSegment[]) {
 }
 export function parseFacingReplyParts(item: {segments?: unknown; dialogue?: unknown; action?: unknown}, format?: FacingReplyFormat, notation?: FacingDialogueNotation) {
   let segments=normalizeFacingSegments(item.segments,notation);
-  const line=typeof item.dialogue==="string"?unwrapDialogue(item.dialogue,notation):"";
-  const movement=splitVisibleCallActions(typeof item.action==="string"?item.action.trim():"");
+  const line=typeof item.dialogue==="string"?unwrapDialogue(cleanFacingText(item.dialogue),notation):"";
+  const movement=splitVisibleCallActions(typeof item.action==="string"?cleanFacingText(item.action):"");
   const actions=[...new Set([...movement.actions,...(movement.speech?[actionText(movement.speech)]:[])])].map(text=>({type:"action" as const,text}));
   if(!segments.length){const lineParts=splitDialogue(line,notation);segments=[...actions.filter(action=>!lineParts.some(part=>part.type==="action"&&part.text===action.text)),...lineParts];}
   else {
@@ -124,8 +126,9 @@ export function parseFacingReplyParts(item: {segments?: unknown; dialogue?: unkn
   return {...summary,segments};
 }
 /** Older edits may only update the legacy fields; never display stale structured parts. */
-export function facingVisibleSegments(turn: {text:string;action?:string;segments?:FacingSegment[]}) {
+export function facingVisibleSegments(turn: {text:string;role?:string;action?:string;segments?:FacingSegment[]}) {
   const parts=normalizeFacingSegments(turn.segments),summary=summarizeFacingSegments(parts);
   if(parts.length&&summary.dialogue===turn.text&&(summary.action??"")===(turn.action??""))return parts;
+  if(turn.role==="assistant")return parseFacingReplyParts({dialogue:turn.text,action:turn.action}).segments;
   return [...(turn.action?[{type:"action" as const,text:turn.action}]:[]),...(turn.text?[{type:"dialogue" as const,text:turn.text}]:[])];
 }

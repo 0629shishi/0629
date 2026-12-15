@@ -66,6 +66,7 @@ export type NativeTimelineEntry = {
     authorType?: "user" | "character" | "npc"; // who authored this entry
     postAuthorType?: "user" | "character"; // for moments: who owns the parent post
     sessionId?: string;
+    storySessionId?: string;
     chatAccountId?: string;
     userNickname?: string;
     facingIdentityId?: string | null;
@@ -589,6 +590,8 @@ function* assembleNativeTimeline(
         if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: storyEntry.id,
+            storySessionId: storyEntry.sessionId,
+            facingIdentityId: storyEntry.identityId,
             sourceApp: "story",
             sourceDetail: "story",
             timestamp: storyEntry.timestamp,

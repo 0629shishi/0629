@@ -5,6 +5,7 @@ import { loadShownImageDataUrl, FACING_REFERENCE_IMAGE_CONTEXT } from "./shown-i
 import { loadCharacters } from "./character-storage";
 import { jsonrepair } from "jsonrepair";
 import { throwIfAborted } from "./abort-utils";
+import {cleanFacingText} from "./facing-safe-text";
 import {facingReplyFormatInstruction,parseFacingReplyParts,type FacingSegment} from "./facing-reply-format";
 import type { ChatMessage } from "./chat-storage";
 import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
@@ -257,17 +258,18 @@ async function facingRequest(options:FacingReplyOptions, preview:boolean) {
   if (preview) return {messages:previewMessagesForApi(api,preset,messages),characterName:character.name,model:api.defaultModel,presetName:preset?.name??"无预设"};
   const output = await sendLLMRequest(api, preset, messages, [], { characterName: character.name, userName: identity?.name }, { appId: "facing", appTags: ["facing"], signal });
   const text = cleanStreamText(output, { stripXmlTags: ["think", "thinking", "analysis", "reasoning"] }).trim();
-  const unfenced = text.replace(/^```(?:json)?\s*|\s*```$/gi, "");
-  let parsed: { calendar_memory?: unknown; segments?: unknown; dialogue?: unknown; action?: unknown; reaction_id?: unknown; scene_id?: unknown; visual_continues?: unknown; replies?: unknown; image_description?: unknown; image_rating?: unknown; image_character_ids?: unknown; image_user_visible?: unknown };
-  try { parsed = unfenced.startsWith("{") ? JSON.parse(jsonrepair(unfenced)) : { dialogue: multi ? "" : unfenced }; }
+  const unfenced = text.replace(/^(?:【(?:(?:当时|当前)?在场|当时的场景)[^】]*】\s*)+/,"").replace(/^```(?:json)?\s*|\s*```$/gi, "");
+  let parsed: { speaker_id?:unknown; calendar_memory?: unknown; segments?: unknown; dialogue?: unknown; action?: unknown; reaction_id?: unknown; scene_id?: unknown; visual_continues?: unknown; replies?: unknown; image_description?: unknown; image_rating?: unknown; image_character_ids?: unknown; image_user_visible?: unknown };
+  try { parsed = unfenced.startsWith("{") ? JSON.parse(jsonrepair(unfenced)) : { dialogue: multi ? "" : cleanFacingText(unfenced) }; }
   catch { throw new Error("角色回应格式有误，可以重试。"); }
   const nextScene = destinations.find(group => group.name === parsed.scene_id);
-  const items = Array.isArray(parsed.replies) ? parsed.replies : multi ? [] : [{ ...parsed, speaker_id: character.id }];
+  const items = Array.isArray(parsed.replies) ? parsed.replies : multi || (parsed.speaker_id && parsed.speaker_id!==character.id) ? [] : [{ ...parsed, speaker_id: character.id }];
   const replies: FacingReply[] = [];
   for (const speakerId of speakingIds) {
     const item = items.find(value => value && typeof value === "object" && value.speaker_id === speakerId);
     if (!item) continue;
     const speaker = cast.find(value => value.id === speakerId) ?? character;
+    if(Array.isArray(item.segments) && item.segments.some((part: {speaker_id?:string}|null)=>part?.speaker_id && part.speaker_id!==speakerId))continue;
     const {dialogue,action,segments}=parseFacingReplyParts(item,settings.replyFormat,settings.dialogueNotation);
     const ownScene = groupFacingScenes(loadFacingUsableAssets(speakerId)).find(group => group.name === (nextScene?.locationName ?? nextScene?.name ?? scene).split(" · ").at(-1));
     const reaction = options.deferVisual ? undefined : ownScene?.reactions.find(asset => asset.id === item.reaction_id || asset.name === item.reaction_id);

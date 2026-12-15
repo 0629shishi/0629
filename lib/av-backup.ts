@@ -117,6 +117,9 @@ async function apply(b:Binding,blob:Blob,hash:string,overwrite:boolean){
   const [db,store]=target(b);
   const current=locate(b,await lookup(db,store,b.key));
   if(!current)return "pending";
+  const category=blob.type.split("/")[0];
+  const expected=b.source==="other"?current.mediaCategory:["music","voice","review"].includes(b.source)?"audio":av(current)&&(["audio","video"].includes(current.mediaType)?current.mediaType:current.mediaData?.fileType);
+  if(expected&&expected!==category)throw Error("音视频类型和目标不符，已跳过");
   if(b.source==="review"){
     if(!blob.type.startsWith("audio/"))throw Error("年鉴音乐格式错误");
     const saved=await updateImageRecord(db,store,b.key,row=>locate(b,row)&&(!row.music?.size||overwrite)?{...row,music:blob,musicOmitted:false}:undefined);
@@ -144,7 +147,7 @@ async function apply(b:Binding,blob:Blob,hash:string,overwrite:boolean){
   });
   return saved?"restored":"pending";
 }
-export async function restoreAv(zip:JSZip,selected:Set<DataModuleId>|null,overwrite=false){
+export async function restoreAv(zip:JSZip,selected:Set<DataModuleId>|null,overwrite=false,retryPending=true){
   const result={restored:0,pending:0,skipped:0,errors:[] as string[]};
   async function restore(entry:Entry,blob:Blob,retry=false){
     if(!/^[a-f0-9]{64}$/.test(entry.hash)||!/^((audio|video)\/[\w.+-]+)(;.*)?$/i.test(entry.mime)||!blob.size||blob.size!==entry.size||await sha256BlobHex(blob)!==entry.hash)throw Error("音视频校验失败");
@@ -162,7 +165,7 @@ export async function restoreAv(zip:JSZip,selected:Set<DataModuleId>|null,overwr
       return bindings.length?{hash:entry.hash,blob,entry:{...entry,bindings}}:null;
     },true);
   }
-  if(zip.file("manifest.json"))for await(const {value} of iterateImageRecords(pending,"pending")){
+  if(retryPending&&zip.file("manifest.json"))for await(const {value} of iterateImageRecords(pending,"pending")){
     try{await restore(value.entry,value.blob,true);}catch(e){result.errors.push(String(e));}
   }
   const file=zip.file("av-manifest.json");

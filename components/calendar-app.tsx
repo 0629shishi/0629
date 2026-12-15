@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { OccasionPanel } from "./calendar/occasions";
-import { occasions,occurs,festivals,countdown } from "@/lib/calendar-occasions";
+import { HolidaySettings, OccasionPanel } from "./calendar/occasions";
+import { occasions,occurs,festivals,countdown,policy,ruleFor,specialKey } from "@/lib/calendar-occasions";
 import {loadChatScope, resolveChatAccountUserIdentity} from "@/lib/chat-scope-storage";
 import { Bot, Check, ChevronLeft, HeartPulse, Plus, Trash2, Wand2, X } from "lucide-react";
 import { Avatar } from "./ui/primitives";
@@ -203,6 +203,7 @@ export function PhoneCalendarApp({
   const weekStart = useMemo(() => getWeekStartIso(parseIsoDate(selectedDate)), [selectedDate]);
 
   const [filter,setFilter]=useState("全部"),[showDates,setShowDates]=useState(false);
+  const [showHolidays,setShowHolidays]=useState(false);
   const [revision,refresh]=useState(0);
   useEffect(()=>{
     const update=()=>refresh(n=>n+1);
@@ -212,13 +213,16 @@ export function PhoneCalendarApp({
   const charId=selectedOwner?.ownerType==="character"?selectedOwner.ownerId:"";
   const scope={characterId:charId,identityId:resolveChatAccountUserIdentity(loadChatScope().chatAccountId,charId||undefined)?.id};
   const dates=useMemo(()=>occasions(scope),[charId,scope.identityId,revision]);
+  const holidays=policy(charId||"global");
+  const inheritedDates=useMemo(()=>charId?occasions({...scope,characterId:""}):[],[charId,scope.identityId,revision]);
   const show=(name:string)=>filter==="全部"||filter===name;
   const labels=(day:string,detail=false)=>[
-    ...dates.filter(o=>show(o.kind)&&occurs(o,day)).map(o=>o.title+(detail?" · "+countdown(o,todayIso):"")),
-    ...(show("节日")?festivals(day):[])
+    ...[...dates,...inheritedDates].filter(o=>show(o.kind)&&occurs(o,day)&&ruleFor(holidays,specialKey(o)).visible).map(o=>o.title+(detail?" · "+countdown(o,todayIso):"")),
+    ...(show("节日")?festivals(day).filter(name=>ruleFor(holidays,name).visible):[])
   ];
   const controls=<div className="occasion-row">
-    <button onClick={()=>setShowDates(true)}>＋ 特别日子</button>
+    <button onClick={()=>setShowDates(true)}>＋ 生日／纪念日</button>
+    <button onClick={()=>setShowHolidays(true)}>节日互动设置</button>
     {["全部","日程","约定","节日","纪念日","生日","经期"].map(name=><button key={name} aria-pressed={filter===name} onClick={()=>setFilter(name)}>{name}</button>)}
   </div>;
   const itemsByDate = useMemo(() => {
@@ -565,7 +569,7 @@ export function PhoneCalendarApp({
             todayIso={todayIso}
             itemsByDate={itemsByDate}
             cycleMap={show("经期")?cycleMap:null}
-            cyclePanel={<>{controls}{labels(selectedDate,true).length>0&&<div className="occasion-row"><button onClick={()=>setShowDates(true)}>{labels(selectedDate,true).join(" / ")}</button></div>}{show("经期")?cyclePanel:null}</>}
+            cyclePanel={<>{controls}{labels(selectedDate,true).length>0&&<div className="occasion-row"><button onClick={()=>setShowHolidays(true)}>{labels(selectedDate,true).join(" / ")}</button></div>}{show("经期")?cyclePanel:null}</>}
             daysPerPage={config.daysPerPage}
             onOpenDaysPicker={() => setShowDaysPanel(true)}
             onOpenCycleSettings={selectedOwner?.ownerType === "user" ? openMenstrualSettings : null}
@@ -575,6 +579,7 @@ export function PhoneCalendarApp({
           />
         )}
 
+        {showHolidays&&<HolidaySettings scope={scope} owner={selectedOwner?.name||"我"} year={Number(selectedDate.slice(0,4))} items={[...dates,...inheritedDates]} close={()=>setShowHolidays(false)}/>}
         {showDates&&<OccasionPanel scope={scope} owner={selectedOwner?.name||"我"} selected={selectedDate} today={todayIso} items={dates} close={()=>setShowDates(false)}/>}
         {fabMenuOpen ? <div className="calendar-fab-backdrop" onClick={() => setFabMenuOpen(false)} /> : null}
         <div className="calendar-fab-stack">

@@ -1630,3 +1630,21 @@
 .memory-calendar button.yr-entry{display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:12px 16px;border:0;border-radius:14px;background:linear-gradient(108deg,#faf2dc,#ecd7b3);color:#573722;margin:10px 0}
 .yr-entry strong{font:600 17px serif;letter-spacing:.07em}
 .yr-entry small{font-size:12px}
+
+.mc-tools {display:flex; gap:4px}
+.memory-calendar .mc-tools button {width:40px; height:40px}
+.mc-modal {position:fixed; margin:auto; inset:0; width:min(91vw,410px); max-height:78vh; max-height:78dvh; border:0; padding:0; border-radius:22px; color:inherit; background:var(--c-surface,#fff); overflow:auto; overscroll-behavior:contain; box-shadow:0 18px 70px #14142129}
+.mc-modal::backdrop {background:#15152455; backdrop-filter:blur(3px)}
+.mc-modal .memory-calendar-panel {margin:0; padding:0 17px 20px; grid-template-columns:minmax(0,1fr); overflow-wrap:anywhere}
+.mc-modal .memory-calendar-bar {position:sticky; top:0; z-index:1; margin:0; padding:12px 0; background:var(--c-surface,#fff)}
+.mc-modal textarea {min-height:72px}
+.mc-scenes {background:var(--c-surface,#fff); border-radius:16px; overflow:hidden}
+.mc-scenes summary {cursor:pointer; padding:15px 12px; font-size:13px; font-weight:550}
+.mc-scenes article {border-top:1px solid #8882}
+.holiday-settings {overscroll-behavior:contain}
+.holiday-settings header {position:sticky; top:-20px; background:var(--c-calendar-bg); padding:12px 0; z-index:1}
+.holiday-settings fieldset {min-width:0; border:0; padding:0}
+.holiday-settings summary {padding:13px 0; cursor:pointer; font-weight:600}
+.holiday-settings details {border-top:1px solid #8883; margin-top:8px}
+.holiday-settings article {padding:10px 12px; margin-bottom:6px; border-radius:14px; background:#8881}
+.holiday-times input {width:42%}

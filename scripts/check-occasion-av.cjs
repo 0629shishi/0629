@@ -64,8 +64,16 @@ async function main(){
   assert((await backup.readBackupManifest(pack.blob)).avPackage);
   const base=await backup.createBackupBlob(["chat","apps"],{separateAv:true,separateContentImages:true});
   const combined=await backup.createBackupBlob(["chat","apps"],{separateAv:true,avPackage:av.allAv});
+  const preview=await backup.readBackupManifest(combined.blob,true);
+  assert.deepEqual(preview.avCounts,{voice:1,music:1});
+  assert.equal(preview.totalRecords,0);
+  assert(!preview.imagePackage);
+  await assert.rejects(backup.readBackupManifest(base.blob,true));
+  await assert.rejects(backup.readBackupManifest(new Blob(["broken"]),true));
   await write(null);await music.deleteTrack("track");await media.deleteMediaRef(ref);
-  const early=await backup.importBackupBlob(pack.blob);
+  const early=await backup.importBackupBlob(combined.blob,undefined,{avOnly:true});
+  assert.equal(early.added+early.overwritten,0);
+  assert.equal((await db.readImageRecords("AiPhoneChatDB","messages")).length,0);
   assert.equal(early.av.pending,2);
   const filled=await backup.importBackupBlob(base.blob);
   assert.deepEqual(filled.errors,[]);
@@ -73,7 +81,7 @@ async function main(){
   assert.equal(await (await music.getAudioBlob("track")).text(),"audio example");
   const restored=(await db.readImageRecords("AiPhoneChatDB","messages"))[0].value;
   assert.equal(await (await media.loadMediaBlob(restored.mediaUrl)).blob.text(),"audio example");
-  assert.equal((await backup.importBackupBlob(pack.blob)).av.skipped,2);
+  assert.equal((await backup.importBackupBlob(pack.blob,undefined,{avOnly:true})).av.skipped,2);
   await write({...row,mediaUrl:"data:audio/mpeg;base64,YQ=="});
   assert.equal((await backup.importBackupBlob(pack.blob)).av.skipped,2);
   assert.equal((await backup.importBackupBlob(combined.blob,undefined,{overwrite:true})).av.restored,2);

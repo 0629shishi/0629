@@ -28,7 +28,8 @@ export function festivals(iso:string){
 }
 export const permissions={chat:"私聊",moment:"朋友圈",invite:"见面邀请函",gift:"礼物卡片",offline:"面对面送礼"};
 export type Action=keyof typeof permissions;
-export type Policy={aware:boolean;active:boolean;allow:Action[]};
+export type HolidayRule={visible?:boolean;aware?:boolean;active?:boolean;from?:string;to?:string};
+export type Policy={aware:boolean;active:boolean;allow:Action[];from?:string;to?:string;individual?:boolean;rules?:Record<string,HolidayRule>};
 export type Occasion={id:string;date:string;title:string;kind:"生日"|"纪念日"|"约定";memory?:boolean};
 type Config={policies:Record<string,Policy>;dates:Record<string,Occasion[]>};
 const key="ai_phone_occasions_v1";
@@ -68,13 +69,41 @@ export function countdown(o:Occasion,today:string){
   const years=Number(date.slice(0,4))-Number(o.date.slice(0,4));
   return [years&&o.kind!=="约定"?years+(o.kind==="生日"?" 岁":" 周年"):"",days===0?"今天":days>0?"还有 "+days+" 天":"已过 "+(-days)+" 天"].filter(Boolean).join(" · ");
 }
-export function todayNames(scope:Scope,date:string){
-  const dates=[...occasions(scope),...occasions({...scope,characterId:""})];
-  return [...festivals(date),...dates.filter(o=>o.kind!=="约定"&&occurs(o,date)).map(o=>o.title+"（"+o.kind+"）")];
+export function festivalList(year:number){
+  const list:{key:string;name:string;date:string;group:string}[]=[];
+  for(let d=new Date(year,0,1,12);d.getFullYear()===year;d.setDate(d.getDate()+1)){
+    const date=formatIsoDate(d);
+    for(const name of festivals(date)){
+      const group=getChinaCalendarMark(date).solarTerm===name?"二十四节气":
+        [...Object.values(traditional),"除夕"].includes(name)?"传统节日":
+        ["520","双十一","跨年夜"].includes(name)?"特殊日期":"中外节日";
+      list.push({key:name,name,date,group});
+    }
+  }
+  return list;
+}
+export function ruleFor(p:Policy,key:string){
+  const rule=p.rules?.[key];
+  return {visible:rule?.visible??true,aware:rule?.aware??p.aware,
+    active:rule?.active??(!p.individual&&p.active),
+    from:rule?.from??p.from??"09:00",to:rule?.to??p.to??"22:00"};
+}
+export const specialKey=(o:Occasion)=>"special:"+o.id;
+export function todayNames(scope:Scope,date:string,mode?:"aware"|"active",time=""){
+  const dates=[...occasions(scope),...(scope.characterId?occasions({...scope,characterId:""}):[])];
+  const p=policy(scope.characterId);
+  const items=[...festivals(date).map(name=>({key:name,name})),...dates.filter(o=>o.kind!=="约定"&&occurs(o,date))
+    .map(o=>({key:specialKey(o),name:o.title+"（"+o.kind+"）"}))];
+  return [...new Set(items.filter(({key})=>{
+    const rule=ruleFor(p,key);
+    if(mode==="aware")return p.aware&&rule.aware;
+    if(mode==="active")return p.active&&rule.active&&rule.from<=time&&time<rule.to;
+    return true;
+  }).map(o=>o.name))];
 }
 export function awareness(scope:Scope,date:string){
   if(!policy(scope.characterId).aware)return "";
-  const names=todayNames(scope,date);
+  const names=todayNames(scope,date,"aware");
   return names.length?"今日日历："+names.join("、")+"。根据关系和性格自然回应，可以不提。":"";
 }
 

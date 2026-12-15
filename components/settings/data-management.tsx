@@ -25,7 +25,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {AvBackupPanel} from "./av-backup-panel";
-import {allAv} from "@/lib/av-backup";
+import {allAv,AV_SOURCES} from "@/lib/av-backup";
 import { ImageBackupPanel } from "./image-backup-panel";
 import { DEFAULT_IMAGE_SELECTION, type ImageBackupSelection } from "@/lib/image-backup";
 import { DATA_MODULES, getLightModuleIds } from "@/lib/data-management/modules";
@@ -68,6 +68,7 @@ import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
+  avOnly:boolean;
   file: File;
   manifest: BackupManifest;
 };
@@ -301,6 +302,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [persisted, setPersisted] = useState<boolean | null>(null);
   const [persistSupported, setPersistSupported] = useState(false);
+  const avInput=useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [cloudConfig, setCloudConfig] = useState<CloudBackupConfig>(DEFAULT_CLOUD_BACKUP_CONFIG);
@@ -498,15 +500,16 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     }
   };
 
-  const handleFileSelected = async (file: File | undefined) => {
+  const handleFileSelected = async (file: File | undefined,avOnly=false) => {
     if (!file) return;
     await runAction("读取备份", async () => {
-      const manifest = await readBackupManifest(file);
-      setPendingImport({ file, manifest });
+      const manifest = await readBackupManifest(file,avOnly);
+      setPendingImport({ file, manifest,avOnly });
       setSelectedImportModules(manifest.modules.map((module) => module.id));
       return `已读取备份：${manifest.modules.map((module) => module.label).join("、")}`;
     });
     if (fileInputRef.current) fileInputRef.current.value = "";
+    if(avInput.current)avInput.current.value="";
   };
 
   const handleImport = (overwrite = false) => {
@@ -524,17 +527,17 @@ export function DataManagement({ onNotice }: DataManagementProps) {
 
   const executeImport = (moduleIds: DataModuleId[], overwrite = false) => runAction("导入中", async () => {
     if (!pendingImport) return "请先选择备份文件。";
-    const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, { overwrite });
+    const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, { overwrite,avOnly:pendingImport.avOnly });
     const importedCount = result.added + result.overwritten + (result.av?.restored||0) + (result.images?.restored||0);
-    if (importedCount === 0 && result.errors.length > 0) {
+    if (!result.av && importedCount === 0 && result.errors.length > 0) {
       throw new Error(`导入失败：${result.errors[0]}`);
     }
     setPendingImport(null);
-    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${result.av ? `；音视频补回 ${result.av.restored}，待匹配 ${result.av.pending}，跳过 ${result.av.skipped}` : ""}${result.images ? `；已补回 ${result.images.restored} 张图片，${result.images.pending} 张待匹配` : ""}`;
+    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${result.av ? `；音视频补回 ${result.av.restored}，待匹配 ${result.av.pending}，跳过 ${result.av.skipped}，失败 ${result.av.errors.length}` : ""}${result.images ? `；已补回 ${result.images.restored} 张图片，${result.images.pending} 张待匹配` : ""}`;
     const errorNote = result.errors.length > 0
       ? `，错误 ${result.errors.length} 个${result.errors[0] ? `\n首个错误：${result.errors[0]}` : ""}`
       : "";
-    setRestartNotice({ title: "导入完成，请彻底重启应用", summary: `${summary}${errorNote}。` });
+    setRestartNotice({ title: "导入完成，请彻底重启应用", summary: `${summary}${errorNote}。${result.av?.pending?"待匹配的音视频已暂存，导入对应常规数据后自动匹配。":""}${result.av?.errors.length?"缺失或损坏的文件请从原设备重新导出。":""}` });
   });
 
   const handlePersist = () => runAction("申请保护", async () => {
@@ -768,7 +771,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               <span className="menu-desc">常规包保留记录、头像、美化及记忆日历。图片与音视频可独立保存或随包导出。下方导入自动识别，先导入专项时未匹配文件暂存，导入基础数据后重试。云端设置不变。</span>
             </div>
           </div>
-          <AvBackupPanel value={av} change={setAv} attached={attachAv} attach={setAttachAv} busy={!!busy} onBusy={b=>setBusy(b?"音视频处理中":null)}/>
+          <input type="file" hidden aria-label="选择音视频专项 ZIP" ref={avInput} accept=".zip,.aiphone,application/zip" onChange={e=>void handleFileSelected(e.target.files?.[0],true)}/>
+          <AvBackupPanel onImport={()=>avInput.current?.click()} value={av} change={setAv} attached={attachAv} attach={setAttachAv} busy={!!busy} onBusy={b=>setBusy(b?"音视频处理中":null)}/>
           <ImageBackupPanel selection={imageSelection} onChange={setImageSelection} attached={attachImages} onAttach={setAttachImages} disabled={Boolean(busy)} onBusy={active=>setBusy(active?"图片处理中":null)}/>
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
@@ -1053,12 +1057,14 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         <div className="modal-overlay" data-ui="modal" onClick={() => { if (!busy) setPendingImport(null); }}>
           <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header" data-ui="modal-header">
-              <h3 className="modal-title">导入备份</h3>
+              <h3 className="modal-title">{pendingImport.avOnly?"导入音视频专项":"导入备份"}</h3>
             </div>
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
                 {formatTime(pendingImport.manifest.createdAt)} · {formatBytes(pendingImport.manifest.totalBytes)}
                 {pendingImport.manifest.avPackage && " · 含音视频专项"}{pendingImport.manifest.imagePackage ? " · 含图片专项，自动补图" : pendingImport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
+                {pendingImport.avOnly&&" · 仅恢复音视频，合并时保留本机可用媒体"}
+                {Object.entries(pendingImport.manifest.avCounts??{}).map(([source,n])=><span style={{display:"block"}} key={source}>{AV_SOURCES[source as keyof typeof AV_SOURCES]} · {n} 处</span>)}
                 {pendingImport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingImport.manifest.dynamicImageDays}天` : ""}
               </p>
               <div className="data-inline-actions" style={{ marginBottom: 10 }}>
@@ -1145,7 +1151,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             confirmRequest.type === "export"
               ? `将导出以下模块：${confirmRequest.labels}。头像和主题等常驻资源完整保留；${attachAv?"含所选音视频专项。":"音视频请单独导出。"}${confirmRequest.images ? "同时扫描并加入所选图片专项，文件会增大。" : "内容图片由图片专项单独导出。"}是否继续？`
               : confirmRequest.type === "import"
-                ? confirmRequest.overwrite
+                ? pendingImport?.avOnly ? `仅恢复所选模块的音视频（${confirmRequest.labels}）。${confirmRequest.overwrite?"将覆盖匹配的已有媒体。":"保留已有媒体，仅补缺失项。"}未匹配项会暂存。继续吗？` : confirmRequest.overwrite
                   ? `覆盖导入会替换匹配记录并补充缺失项，保留未匹配的本机记录。所选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
                   : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 保留本机数据，仅补缺失项。是否继续？`
                 : confirmRequest.type === "media-maintenance"

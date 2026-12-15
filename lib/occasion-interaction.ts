@@ -9,8 +9,11 @@ import {changeFacingTurns,loadFacingMeetings,facingDefaultMeeting} from "./facin
 
 const runKey="ai_phone_occasion_runs_v1";
 export function eligible(s:ChatSession,now:Date){
-  return !s.isGroup&&!s.isMuted&&!s.isBlacklisted&&now.getHours()>=9&&now.getHours()<22
-    &&sessionMatchesChatScope(s)&&characterMatchesChatScope(s.contactId)&&policy(s.contactId).active;
+  const p=policy(s.contactId),time=now.toTimeString().slice(0,5);
+  const within=(from:string,to:string)=>from<=time&&time<to;
+  return !s.isGroup&&!s.isMuted&&!s.isBlacklisted&&(within(p.from??"09:00",p.to??"22:00")||
+    Object.values(p.rules??{}).some(r=>r.active!==false&&within(r.from??p.from??"09:00",r.to??p.to??"22:00")))
+    &&sessionMatchesChatScope(s)&&characterMatchesChatScope(s.contactId)&&p.active;
 }
 export function decision(raw:string,allowed:Action[]){
   try{
@@ -41,7 +44,9 @@ async function run(){
     const scope={characterId:id,identityId:identity?.id??null};
     const token=JSON.stringify([id,scope.identityId,session.chatAccountId]);
     if(previous.day===day&&previous.ids.includes(token))continue;
-    const names=todayNames(scope,day);
+    const names=todayNames(scope,day,"active",now.toTimeString().slice(0,5));
+    const authorized=()=>document.visibilityState==="visible"&&formatIsoDate(new Date())===day&&
+      JSON.stringify(names)===JSON.stringify(todayNames(scope,day,"active",new Date().toTimeString().slice(0,5)));
     if(!names.length)continue;
     const character=loadCharacters().find(c=>c.id===id);
     const slot=resolveBinding(loadBindingConfig(),id,"calendar");
@@ -51,6 +56,10 @@ async function run(){
     const allowed=policy(id).allow.filter(a=>Object.hasOwn(permissions,a)&&(a!=="offline"||meeting()));
     if(!allowed.length||!await claim(day,token,Date.now()))continue;
     const {sendLLMRequest}=await import("./chat-engine");
+    const current=loadChatSessions().find(s=>s.id===session.id);
+    if(!current||!eligible(current,new Date())||current.contactId!==id||current.chatAccountId!==session.chatAccountId||
+      (resolveChatAccountUserIdentity(current.chatAccountId,id)?.id??null)!==scope.identityId||
+      !authorized()||!allowed.every(a=>policy(id).allow.includes(a)))return;
     const raw=await sendLLMRequest(api,null,[
       {role:"system",content:"你是"+character.name+"。"+character.persona+"\n今天是"+day+"。根据性格和关系，自主选择一种互动或沉默。只返回 JSON {\"action\":\"silent\",\"text\":\"\"}。可选："+allowed.map(a=>a+"="+permissions[a]).join("、")+"。礼物卡片只写礼物名，面对面送礼写送礼动作与台词，邀请写见面内容。朋友圈不透露他人隐私。"},
       {role:"user",content:JSON.stringify({对象:identity?.name||"用户",日历:names})}
@@ -60,7 +69,7 @@ async function run(){
     const {action,text}=choice;
     const valid=()=>{
       const s=loadChatSessions().find(s=>s.id===session.id);
-      return s&&s.contactId===id&&eligible(s,new Date())&&policy(id).allow.includes(action)&&formatIsoDate(new Date())===day&&
+      return s&&s.contactId===id&&s.chatAccountId===session.chatAccountId&&authorized()&&eligible(s,new Date())&&policy(id).allow.includes(action)&&formatIsoDate(new Date())===day&&
         (resolveChatAccountUserIdentity(s.chatAccountId,id)?.id??null)===scope.identityId&&document.visibilityState==="visible";
     };
     if(!valid())return;

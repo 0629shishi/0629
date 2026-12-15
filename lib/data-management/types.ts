@@ -153,6 +153,7 @@ export type BackupManifest = {
   mediaExcluded?: boolean;
   imagePackage?: boolean;
   avPackage?: boolean;
+  avCounts?: Record<string,number>;
   /** Dynamic chat/moments images are limited to this many recent days. */
   dynamicImageDays?: 3 | 7;
 };
@@ -163,6 +164,7 @@ export type BackupEnvelope = {
 };
 
 export type ImportOptions = {
+  avOnly?: boolean;
   overwrite?: boolean;
 };
 

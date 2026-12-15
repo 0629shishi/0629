@@ -566,6 +566,8 @@ export function storyReplyVersion(message: StoryMessage): StoryReplyVersion {
 }
 
 export type StoryProjectionEntry = {
+  sessionId?: string;
+  identityId?: string | null;
   id: string;
   timestamp: string;
   content: string;
@@ -1343,6 +1345,8 @@ export function loadStoryProjectionEntries(
     const ts = formatChatTimestamp(timestamp);
     projections.push({
       id: `story_projection_${current.id}`,
+      sessionId: current.mergeOrigin?.sessionId ?? current.sessionId,
+      identityId: sessionById.get(current.sessionId)?.facingIdentity?.id,
       timestamp,
       content: `[事件 ${ts}] ${options?.includeUnmemorized ? `【${sessionLabels.get(current.sessionId) || "剧情"}】` : ""}${summaryText}`,
       ...(options?.includeUnmemorized ? { sourceLabel: sessionLabels.get(current.sessionId) } : {}),

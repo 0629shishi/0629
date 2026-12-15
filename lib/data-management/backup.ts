@@ -1,4 +1,4 @@
-import {scanAv,stripAv,restoreAv,type AvSelection} from "../av-backup";
+import {AV_SOURCES,scanAv,stripAv,restoreAv,type AvSelection} from "../av-backup";
 import JSZip from "jszip";
 import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
@@ -522,33 +522,43 @@ export async function readBackupBlob(blob: Blob): Promise<BackupEnvelope> {
 }
 
 /** Read only the tiny manifest for the import preview; module JSON stays compressed. */
-export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
+export async function readBackupManifest(blob: Blob, avOnly=false): Promise<BackupManifest> {
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
   const manifest=manifestFile?await parseManifestFile(manifestFile):null;
   const av=zip.file("av-manifest.json"),images=zip.file("image-manifest.json");
+  if(avOnly&&!av)throw Error("未找到音视频专项，请选择音视频 ZIP 或带音视频专项的常规包。");
   if(!av&&!images){
     if(!manifest)throw Error("未识别的备份文件");
     return manifest;
   }
   const ids=new Set<DataModuleId>();
+  const avCounts:Record<string,number>={};
   let createdAt=manifest?.createdAt;
   if(av){
     const data=JSON.parse(await av.async("string"));
     if(data.format!=="float-av"||data.version!==1||!Array.isArray(data.entries))throw Error("音视频专项格式无效");
     createdAt??=data.createdAt;
-    for(const e of data.entries)for(const b of e.bindings)ids.add(b.source==="review"?"memory":b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat");
+    for(const e of data.entries){
+      if(!Array.isArray(e.bindings))throw Error("音视频位置无效");
+      for(const b of e.bindings){
+        if(!Object.hasOwn(AV_SOURCES,b.source))throw Error("音视频来源无效");
+        avCounts[b.source]=(avCounts[b.source]??0)+1;
+        ids.add(b.source==="review"?"memory":b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat");
+      }
+    }
+    if(avOnly&&!ids.size)throw Error("专项包内没有可关联的音视频。");
   }
-  if(images){
+  if(images&&!avOnly){
     const data=JSON.parse(await images.async("string"));
     if(data.format!=="ai-phone-image-backup"||data.version!==1||!Array.isArray(data.images))throw Error("图片专项格式无效");
     createdAt??=data.createdAt;
     for(const e of data.images)for(const b of e.bindings)ids.add(imageModule(b));
   }
-  const modules=[...manifest?.modules??[]];
+  const modules=avOnly?[]:[...manifest?.modules??[]];
   for(const m of DATA_MODULES)if(ids.has(m.id)&&!modules.some(x=>x.id===m.id))modules.push({id:m.id,label:m.label+"（仅媒体）",records:0,bytes:0});
-  return {...manifest,format:"ai-phone-backup",version:manifest?.version??2,origin:manifest?.origin??"special",modules,
-    createdAt:createdAt||new Date().toISOString(),totalRecords:manifest?.totalRecords??0,totalBytes:blob.size,imagePackage:!!images,avPackage:!!av};
+  return {...(avOnly?{}:manifest),avCounts,format:"ai-phone-backup",version:manifest?.version??2,origin:avOnly?"special":manifest?.origin??"special",modules,
+    createdAt:createdAt||new Date().toISOString(),totalRecords:avOnly?0:manifest?.totalRecords??0,totalBytes:blob.size,imagePackage:!avOnly&&!!images,avPackage:!!av};
 }
 
 function imageModule(b:import("../image-backup-sources").ImageBinding):DataModuleId{
@@ -571,11 +581,16 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
   if (manifestFile) await parseManifestFile(manifestFile);
-  else await readBackupManifest(blob);
+  else if(!options.avOnly) await readBackupManifest(blob);
 
   const selected = moduleIds && moduleIds.length > 0 ? new Set(moduleIds) : null;
   const total: ImportResult = { added: 0, skipped: 0, overwritten: 0, errors: [] };
 
+  if(options.avOnly){
+    if(!zip.file("av-manifest.json"))throw Error("未找到音视频专项");
+    const av=await restoreAv(zip,selected,options.overwrite,false);
+    return {...total,av,errors:av.errors};
+  }
   // Pull each media binary straight from the zip, one at a time (low peak memory).
   // v1 backups have no media/ entries — markers there are inline base64, resolver is never hit.
   const invalidMedia = new Set<string>();
