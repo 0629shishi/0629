@@ -12,6 +12,7 @@ import { buildGroupAdminBracketText } from "./group-admin";
 import { loadMomentPosts, loadMomentComments } from "./moments-storage";
 import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
+import { speakerLookup } from "./memory-speaker";
 import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryConfig } from "./memory-types";
@@ -69,6 +70,8 @@ export type NativeTimelineEntry = {
     storySessionId?: string;
     chatAccountId?: string;
     userNickname?: string;
+    originalSpeaker?: string;
+    preCorrectionContent?: string;
     facingIdentityId?: string | null;
     groupSessionId?: string; // for group chat: which group session
     groupName?: string;      // for group chat: display name of the group
@@ -214,9 +217,11 @@ function* assembleNativeTimeline(
     const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
     const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s));
 
+    const namesFor = speakerLookup(characterId);
     // Process group sessions
     for (const gs of groupSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
+        const corrected = namesFor(gs.id, gs.chatAccountId);
         const messages = loadChatMessages(gs.id);
         for (const msg of messages) {
             if (++processedMessages % 100 === 0) yield;
@@ -224,8 +229,10 @@ function* assembleNativeTimeline(
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
 
+            const originalSpeaker = msg.role === "user" ? msg.senderName || sessionUserName : undefined;
+            const displayName = originalSpeaker ? corrected(msg.id,originalSpeaker) : sessionUserName;
             let sender: string;
-            if (msg.role === "user") sender = msg.senderName || sessionUserName;
+            if (msg.role === "user") sender = displayName;
             else if (msg.role === "tool") sender = "工具";
             else if (isSystemInstructionMessage(msg)) sender = "系统指令";
             else if (msg.role === "system") continue; // skip system messages in group timeline
@@ -301,7 +308,9 @@ function* assembleNativeTimeline(
                 sourceDetail: "group",
                 authorType: msg.role === "user" ? "user" : "character",
                 chatAccountId: gs.chatAccountId,
-                userNickname: sessionUserName,
+                originalSpeaker,
+                preCorrectionContent: originalSpeaker && displayName !== originalSpeaker ? `${msgLabel} ${originalSpeaker}: ${content}` : undefined,
+                userNickname: originalSpeaker && displayName !== originalSpeaker ? displayName : sessionUserName,
                 groupSessionId: gs.id,
                 groupName: gs.groupName || "群聊",
                 timestamp: msg.createdAt,
@@ -312,6 +321,7 @@ function* assembleNativeTimeline(
 
     for (const session of directSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
+        const corrected = namesFor(session.id, session.chatAccountId);
         const messages = loadChatMessages(session.id);
         for (const msg of messages) {
             if (++processedMessages % 100 === 0) yield;
@@ -364,7 +374,9 @@ function* assembleNativeTimeline(
                 continue;
             }
 
-            const sender = msg.role === "user" ? (msg.senderName || sessionUserName) : msg.role === "tool" ? "工具" : `${charName}（对${sessionUserName}）`;
+            const originalSpeaker = msg.role === "user" ? msg.senderName || sessionUserName : msg.role === "assistant" ? sessionUserName : undefined;
+            const displayName = originalSpeaker ? corrected(msg.id,originalSpeaker) : sessionUserName;
+            const sender = msg.role === "user" ? displayName : msg.role === "tool" ? "工具" : `${charName}（对${displayName}）`;
             let content = stripStateAndInnerForPrompt(msg.content || "");
 
             // Action notifications: always override content to bracket format (stored content is natural language for UI)
@@ -430,7 +442,10 @@ function* assembleNativeTimeline(
                 sourceDetail: "direct",
                 sessionId: session.id,
                 chatAccountId: session.chatAccountId,
-                userNickname: sessionUserName,
+                originalSpeaker,
+                preCorrectionContent: originalSpeaker && displayName !== originalSpeaker
+                    ? `${msgLabel} ${msg.role === "user" ? originalSpeaker : charName + "（对" + originalSpeaker + "）"}: ${content}` : undefined,
+                userNickname: originalSpeaker && displayName !== originalSpeaker ? displayName : sessionUserName,
                 authorType: msg.role === "user" ? "user" : "character",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${content}`,

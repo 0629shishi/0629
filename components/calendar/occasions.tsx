@@ -1,5 +1,6 @@
 "use client";
 import { useMemo, useState } from "react";
+import { loadCharacters } from "@/lib/character-storage";
 import {
   changeConfig,
   builtInPreset,
@@ -179,11 +180,71 @@ export function HolidaySettings({
   const activeNames = (policy: Policy) => [
     ...new Set(dates.filter((d) => ruleFor(policy, d.key).active).map((d) => d.name)),
   ];
+  const [batch, selectBatch] = useState<string[] | null>(null);
+  const [search, searchFor] = useState("");
+  const [applying, setApplying] = useState(false);
+  const batchCharacters = useMemo(
+    () => (batch === null ? [] : loadCharacters().filter((c) => c.id && c.id !== "global")),
+    [batch === null],
+  );
+  const matching = batchCharacters.filter((c) => c.name.toLowerCase().includes(search.trim().toLowerCase()));
+  async function applyMany() {
+    if (!batch?.length || applying) return;
+    const characters = batchCharacters.filter((c) => batch.includes(c.id));
+    const changes = characters.map((c) => {
+      const before = policy(c.id);
+      const after = applyPresetTo(before, template);
+      // Preserve the recipient's personal anniversaries and birthdays.
+      after.rules = Object.fromEntries([
+        ...Object.entries(after.rules ?? {}).filter(([k]) => !k.startsWith("special:")),
+        ...Object.entries(before.rules ?? {}).filter(([k]) => k.startsWith("special:")),
+      ]);
+      return { id: c.id, name: c.name, after };
+    });
+    const enabled = changes.filter((x) => x.after.active);
+    const snapshot = config().policies;
+    const notice = [
+      "将「" + template.name + "」应用到 " + changes.length + " 个角色？",
+      changes.map((c) => c.name).join("、"),
+      "所选角色将单独设置，不再跟随全局。替换节日、时段、互动方式和沉默选项。两个总开关与个人日期勾选保持原状。",
+      changes.some((c) => c.after.aware) ? awarenessNote : "",
+      enabled.length
+        ? "主动已开启的角色有 " +
+          enabled.map((c) => c.name).join("、") +
+          "。预设主动日期为 " +
+          (templateDates.join("、") || "无") +
+          "。" +
+          trigger +
+          cost +
+          limit
+        : "不会开启主动互动。",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    if (!window.confirm(notice)) return;
+    setApplying(true);
+    setError("");
+    try {
+      await changeConfig((c) => {
+        for (const key of ["global", ...batch])
+          if (JSON.stringify(c.policies[key]) !== JSON.stringify(snapshot[key]))
+            throw Error("设置已改变，请重新确认。");
+        for (const item of changes) c.policies[item.id] = item.after;
+      });
+      selectBatch(null);
+      setMessage("已将「" + template.name + "」应用到 " + changes.length + " 个角色。");
+    } catch {
+      setError("未能保存，请重新核对设置后再试。");
+    } finally {
+      setApplying(false);
+    }
+  }
   const templateDates = activeNames(template.settings);
   const trigger = "仅在允许主动互动的日期和时段内，且小手机在前台时，才可能单独调用日历 API 判断是否联系你。";
   const cost =
     "即使当天没私聊，系统也可能发起这次请求。若模型选择沉默，你不会收到消息，但判断用到的输入和输出 Token 仍可能计费。";
-  const limit = "同一角色、用户身份和聊天账号组合当天最多判断 1 次。多个节日重合也不重复判断，不同角色分别计算。";
+  const limit =
+    "同一角色、用户身份和聊天账号组合当天最多判断 1 次。多个节日重合也不重复判断，不同角色分别计算。";
   const awarenessNote =
     "私聊时会附上当天勾选「感知」的节日信息，增加输入 Token。没有私聊请求，感知本身不产生消耗。";
   function persist(update: Parameters<typeof changeConfig>[0], note = "") {
@@ -219,7 +280,8 @@ export function HolidaySettings({
     );
   }
   function toggleAware() {
-    if (p.aware && p.active && !window.confirm("关闭私聊感知也会关闭主动互动。已选日期保留，继续吗？")) return;
+    if (p.aware && p.active && !window.confirm("关闭私聊感知也会关闭主动互动。已选日期保留，继续吗？"))
+      return;
     save({ ...p, aware: !p.aware, active: false });
   }
   function update(key: string, change: HolidayRule) {
@@ -285,6 +347,72 @@ export function HolidaySettings({
       </div>
     );
   }
+  if (batch !== null)
+    return (
+      <div
+        className="modal-overlay calendar-edit-modal-overlay"
+        onClick={() => !applying && selectBatch(null)}
+      >
+        <section
+          className="occasion-panel holiday-settings holiday-batch"
+          role="dialog"
+          aria-label="批量应用节日预设"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <header>
+            <b>应用「{template.name}」</b>
+            <button type="button" disabled={applying} onClick={() => selectBatch(null)}>
+              返回
+            </button>
+          </header>
+          <small>所选角色将不再跟随全局。保留各自的感知和主动总开关，生日和纪念日勾选不变。</small>
+          <input
+            type="search"
+            value={search}
+            aria-label="搜索角色"
+            placeholder="搜索角色"
+            onChange={(e) => searchFor(e.target.value)}
+          />
+          <div className="batch-bar">
+            <button
+              type="button"
+              onClick={() => selectBatch([...new Set([...batch, ...matching.map((c) => c.id)])])}
+            >
+              {search.trim() ? "全选搜索结果" : "全选"}
+            </button>
+            <button type="button" onClick={() => selectBatch([])}>
+              取消全选
+            </button>
+            <span>已选 {batch.length} 人</span>
+          </div>
+          <div className="batch-list">
+            {!matching.length && <small>没有找到角色</small>}
+            {matching.map((c) => (
+              <label key={c.id}>
+                <input
+                  type="checkbox"
+                  checked={batch.includes(c.id)}
+                  onChange={() =>
+                    selectBatch(batch.includes(c.id) ? batch.filter((b) => b !== c.id) : [...batch, c.id])
+                  }
+                />
+                {c.name}
+                <small>{policy(c.id).active ? "主动已开" : "主动关闭"}</small>
+              </label>
+            ))}
+          </div>
+          {error && <small role="alert">{error}</small>}
+          <button
+            className="batch-apply"
+            type="button"
+            disabled={applying || !batch.length}
+            onClick={() => void applyMany()}
+          >
+            应用到所选 {batch.length} 人
+          </button>
+        </section>
+      </div>
+    );
   return (
     <div className="modal-overlay calendar-edit-modal-overlay" onClick={close}>
       <section
@@ -359,6 +487,17 @@ export function HolidaySettings({
             <button
               type="button"
               onClick={() => {
+                searchFor("");
+                setError("");
+                edit(undefined);
+                selectBatch([]);
+              }}
+            >
+              多选角色
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 edit("new");
                 setName("");
               }}
@@ -428,7 +567,9 @@ export function HolidaySettings({
           {error && <small role="alert">{error}</small>}
         </div>
         {needsReview(rawPolicy(id)) && (
-          <small>旧设置允许全部日期，或曾单独开启主动互动。已暂停主动判断，并取消与感知冲突的主动勾选。请核对日期后再开启。</small>
+          <small>
+            旧设置允许全部日期，或曾单独开启主动互动。已暂停主动判断，并取消与感知冲突的主动勾选。请核对日期后再开启。
+          </small>
         )}
         {inherit && <small>当前使用全局设置，取消跟随即可为 {owner} 单独调整。</small>}
         {id !== "global" && (
@@ -510,7 +651,10 @@ export function HolidaySettings({
                   type="checkbox"
                   checked={p.allow.includes(a)}
                   onChange={() =>
-                    save({ ...p, allow: p.allow.includes(a) ? p.allow.filter((x) => x !== a) : [...p.allow, a] })
+                    save({
+                      ...p,
+                      allow: p.allow.includes(a) ? p.allow.filter((x) => x !== a) : [...p.allow, a],
+                    })
                   }
                 />{" "}
                 {permissions[a]}

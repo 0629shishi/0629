@@ -769,7 +769,7 @@ export function MemoryBankPage({
                 {activeTab !== "calendar" && <div className="memory-search-actions"><input className="ui-input" type="search" aria-label="搜索记忆" placeholder="搜索标签、内容、昵称…" value={search} onChange={event => setSearch(event.target.value)} />
                     {(activeTab === "short" || activeTab === "shared") && <button type="button" onClick={() => setRepairOpen(true)}>扫描遗漏／误删记忆</button>}</div>}
                 {repairOpen && (activeTab === "short" || activeTab === "shared") && <MemoryRepairDialog key={`${selectedChar.id}:${activeTab}`} characterId={selectedChar.id} characterName={selectedChar.name} scope={activeTab} current={filterEvents}
-                    onClose={() => setRepairOpen(false)} onImported={() => { void loadDetailData(selectedChar.id); showNotice("所选记忆已按原时间恢复或导入"); }} />}
+                    onSpeakerChange={()=>{void loadDetailData(selectedChar.id); showNotice("短期记忆称呼已更新，聊天和记忆原文未改动")}} onClose={() => setRepairOpen(false)} onImported={() => { void loadDetailData(selectedChar.id); showNotice("所选记忆已按原时间恢复或导入"); }} />}
                 {/* Content */}
                 <div className="memory-detail-scroll flex-1 overflow-y-auto flex flex-col gap-2 min-h-0">
                     <MemoryDetailBoundary>

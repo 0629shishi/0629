@@ -74,6 +74,22 @@ function renderer(g: CanvasRenderingContext2D) {
     g.fill();
     g.restore();
   }
+  // Reuse the sampled curve, arc length and ribbon normals across frames.
+  // Draw a filled strip per colour run instead of hundreds of stroked segments.
+  const samples = 32,
+    n = 8 * samples + 1;
+  const buffer = () => new Float32Array(n);
+  const xs = buffer(),
+    ys = buffer(),
+    dist = buffer(),
+    dx = buffer(),
+    dy = buffer(),
+    widths = buffer(),
+    shade = buffer();
+  for (let i = 0; i < n; i++) {
+    widths[i] = 1.7 + 3.9 * pow(0.5 + 0.5 * cos((i / samples) * 4.1 - 0.25), 1.3);
+    shade[i] = sin((i / samples) * 3.6) < -0.65 ? 1 : 0;
+  }
   function bow(t: number, target: number, move: number) {
     const cream = "#fff9f5",
       red = "#bb364e",
@@ -99,44 +115,55 @@ function renderer(g: CanvasRenderingContext2D) {
       [16, 23, 25, 50, 52, 42],
       [86, 30, 68, 91 - sway, 110, 81 - sway],
     ];
-    let line: { x: number; y: number; d: number; u: number }[] = [],
-      total = 0;
-    let [x, y] = knots[0];
+    let [x, y] = knots[0],
+      idx = 0;
+    xs[0] = x;
+    ys[0] = y;
     for (let j = 1; j < knots.length; j++) {
       const [ax, ay, bx, by, ex, ey] = knots[j];
-      for (let m = 0; m < 80; m++) {
-        const p = m / 80,
-          px = b(x, ax, bx, ex, p),
-          py = b(y, ay, by, ey, p),
-          l = line.at(-1);
-        if (l) total += Math.hypot(l.x - px, l.y - py);
-        line.push({ x: px, y: py, d: total, u: j - 1 + p });
+      for (let m = 1; m <= samples; m++) {
+        const p = m / samples;
+        idx++;
+        xs[idx] = b(x, ax, bx, ex, p);
+        ys[idx] = b(y, ay, by, ey, p);
+        const a = xs[idx] - xs[idx - 1],
+          c = ys[idx] - ys[idx - 1];
+        dist[idx] = dist[idx - 1] + Math.sqrt(a * a + c * c);
       }
       x = ex;
       y = ey;
     }
-    let ph = cl((t + 0.045) / 1.14),
-      head = total * (ph - 0.046 * sin(ph * PI * 2)),
-      end = 0;
-    let list = line.filter(({ d }) => d < head && d > end);
-    for (let j = 1; j < list.length; j++) {
-      let a = list[j - 1],
-        h = list[j],
-        d = h.d / total,
-        w = 1.7 + 3.9 * pow(0.5 + 0.5 * cos(h.u * 4.1 - 0.25), 1.3);
-      let width = w * min(1, 0.24 + (head - h.d) / 26, 0.14 + (h.d - end) / 32);
-      g.lineWidth = width * (1 + 0.42 * move);
-      g.lineCap = "round";
-      g.strokeStyle = Math.sin(h.u * 3.6) < -0.65 ? dark : red;
-      g.beginPath();
-      g.moveTo(a.x, a.y);
-      g.lineTo(h.x, h.y);
-      g.stroke();
+    const ph = cl((t + 0.045) / 1.14),
+      head = dist[idx] * (ph - 0.046 * sin(ph * PI * 2));
+    let tip = 1;
+    while (tip < idx && dist[tip] < head) tip++;
+    const f = cl((head - dist[tip - 1]) / (dist[tip] - dist[tip - 1] || 1));
+    xs[tip] = mix(xs[tip - 1], xs[tip], f);
+    ys[tip] = mix(ys[tip - 1], ys[tip], f);
+    dist[tip] = head;
+    let start = 0;
+    for (let i = 0; i <= tip; i++) {
+      const a = max(0, i - 1),
+        b = min(tip, i + 1);
+      const vx = xs[b] - xs[a],
+        vy = ys[b] - ys[a];
+      const span = widths[i] * min(1, 0.24 + (head - dist[i]) / 26, 0.14 + dist[i] / 32) * (1 + 0.42 * move) * 0.5;
+      const normal = span / (Math.sqrt(vx * vx + vy * vy) || 1);
+      dx[i] = -vy * normal;
+      dy[i] = vx * normal;
+      // Break at each cubic too so a loop crossing keeps its layering.
+      if (i > 0 && (i === tip || shade[i] !== shade[i + 1] || i % samples === 0)) {
+        g.beginPath();
+        g.moveTo(xs[start] + dx[start], ys[start] + dy[start]);
+        for (let k = start + 1; k <= i; k++) g.lineTo(xs[k] + dx[k], ys[k] + dy[k]);
+        for (let k = i; k >= start; k--) g.lineTo(xs[k] - dx[k], ys[k] - dy[k]);
+        g.closePath();
+        g.fillStyle = shade[i] ? dark : red;
+        g.fill();
+        start = i;
+      }
     }
-    if (list.length) {
-      let tip = list.at(-1)!;
-      star(tip.x, tip.y, 4.8 * sin(ph * PI), 1.35, red);
-    }
+    if (ph < 1) star(xs[tip], ys[tip], 4.8 * sin(ph * PI), 1.35, red);
     let pop = sm((t - 0.86) / 0.24);
     if (pop > 0) {
       g.save();
@@ -163,22 +190,29 @@ function renderer(g: CanvasRenderingContext2D) {
     g.restore();
   }
 
+  let settled = false;
   return (t: number) => {
     g.save();
     g.translate(0, -290);
-    bow(Math.min(t, 2.1) * 1.78, 288, sm((t - 0.775) / 0.322));
-    const alpha = sm((t - 1.096) / 0.255);
-    g.save();
-    g.fillStyle = "#9f263f";
-    g.globalAlpha = alpha;
-    g.translate(-12, 4 * (1 - alpha));
-    for (const { x, y, path } of letters) {
+    if (!settled) {
+      bow(Math.min(t, 2.1) * 1.78, 288, sm((t - 0.775) / 0.322));
+      const alpha = sm((t - 1.096) / 0.255);
       g.save();
-      g.translate(x, y);
-      g.fill(path);
+      g.fillStyle = "#9f263f";
+      g.globalAlpha = alpha;
+      g.translate(-12, 4 * (1 - alpha));
+      for (const { x, y, path } of letters) {
+        g.save();
+        g.translate(x, y);
+        g.fill(path);
+        g.restore();
+      }
       g.restore();
+      settled = t >= 1.36;
+    } else {
+      g.fillStyle = "#fff9f5";
+      g.fillRect(218, 380, 43, 13);
     }
-    g.restore();
     for (let j = 0; j < 6; j++) {
       const v = ((t - 1.14) % 1.04) - j * 0.083;
       const a = sm((t - 1.126 - j * 0.024) / 0.16),
@@ -199,9 +233,13 @@ export function BowIntro({ ready, onEnter }: { ready: boolean; onEnter: () => vo
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const timer = window.setTimeout(() => setDone(true), reduced ? 0 : 2100);
     let frame = 0;
-    const g = canvas.current?.getContext("2d");
-    if (g) {
-      g.setTransform(3, 0, 0, 3, 0, 0);
+    const node = canvas.current;
+    const g = node?.getContext("2d", { alpha: false });
+    if (g && node) {
+      const scale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+      node.width = Math.round(400 * scale);
+      node.height = Math.round(180 * scale);
+      g.setTransform(node.width / 400, 0, 0, node.height / 180, 0, 0);
       const draw = renderer(g);
       const start = performance.now();
       function animate(now: number) {
@@ -225,7 +263,7 @@ export function BowIntro({ ready, onEnter }: { ready: boolean; onEnter: () => vo
       aria-label="正在进入"
       style={{ background: "#fff9f5", display: "grid", placeItems: "center" }}
     >
-      <canvas width={1200} height={540} ref={canvas} style={{ width: "min(100vw, 440px)", height: "auto" }}>
+      <canvas width={800} height={360} ref={canvas} style={{ width: "min(100vw, 440px)", height: "auto" }}>
         Loading……
       </canvas>
     </main>

@@ -106,9 +106,30 @@ async function checkCalendar() {
   assert.ok(old.truncated);
   assert.equal(h.parseHistory(old, old.raw).events.length, 1);
   assert.throws(() => recovery.legacyDraft(log, "乙", id, timeline, state));
+  const shifted = recovery.legacyDraft(log, "甲", id, timeline.slice(1), state);
+  assert.equal(shifted.originalCount, 2363);
+  assert.equal(h.parseHistory(shifted, shifted.raw).events.length, 0);
+  assert.equal(shifted.rows[0].index, 2);
+  assert.throws(() => recovery.legacyDraft(log, "甲", id, [], state));
   assert.throws(() =>
-    recovery.legacyDraft(log, "甲", id, timeline.slice(1), state),
+    recovery.legacyDraft(log, "甲", id, timeline, state, req.content + "wrong"),
   );
+  const drift = recovery.legacyDraft(
+    log,
+    "甲",
+    id,
+    timeline.slice(0, -1),
+    state,
+  );
+  assert.equal(h.parseHistory(drift, drift.raw).events.length, 1);
+  const renamed = timeline.map((e, i) =>
+    i
+      ? e
+      : { ...e, preCorrectionContent: e.content, content: "新称呼 游乐园约会" },
+  );
+  const alias = recovery.legacyDraft(log, "甲", id, renamed, state);
+  assert.equal(h.parseHistory(alias, alias.raw).events.length, 1);
+  assert.equal(recovery.changedSources(alias, renamed, state).size, 0);
   const mixed = h.parseHistory(
     req,
     JSON.stringify({
@@ -141,6 +162,61 @@ async function checkCalendar() {
     h.parseHistory(req, json({ ...event, ids: ["1", "3"], quote: "游 乐 园" }))
       .events.length,
     1,
+  );
+  const speaker = load("lib/memory-speaker.ts");
+  const alts = load("lib/chat-alt-account-storage.ts");
+  alts.saveChatAltAccounts([
+    { id: "live", nickname: "旧称呼", userIdentityId: "id1" },
+    {
+      id: "other",
+      nickname: "旧称呼",
+      userIdentityId: "id2",
+      deletedAt: "2026-01-01",
+    },
+  ]);
+  const direct = {
+    id: "msg",
+    sourceApp: "chat",
+    sourceDetail: "direct",
+    sessionId: "test",
+    timestamp: "2026-12-12T09:10:00",
+    originalSpeaker: "旧称呼",
+    content: "[私聊] 旧称呼: 正文里的旧称呼",
+  };
+  const rows = [
+    direct,
+    { ...direct, id: "tomorrow", timestamp: "2026-12-13T09:10:00" },
+    { ...direct, chatAccountId: "live" },
+    { ...direct, chatAccountId: "other" },
+  ];
+  const original = JSON.stringify(rows);
+  const groups = speaker.speakerGroups(
+    rows,
+    "主号",
+    "2026-12-12",
+    "2026-12-12",
+  );
+  assert.equal(groups.length, 2);
+  assert.equal(groups[1].account, "other");
+  await speaker.saveSpeakers("demo", groups[0], "主号");
+  const lookup = speaker.speakerLookup("demo");
+  assert.equal(lookup("test")("msg", "旧称呼"), "主号");
+  for (const value of [
+    lookup("test")("tomorrow", "旧称呼"),
+    lookup("test", "live")("msg", "旧称呼"),
+    lookup("test", "other")("msg", "旧称呼"),
+    speaker.speakerLookup("B")("test")("msg", "旧称呼"),
+  ])
+    assert.equal(value, "旧称呼");
+  assert.equal(lookup("test")("msg", "第三人"), "第三人");
+  await speaker.undoSpeakers("demo", speaker.corrections("demo")[0].id);
+  assert.equal(
+    speaker.speakerLookup("demo")("test")("msg", "旧称呼"),
+    "旧称呼",
+  );
+  assert.equal(JSON.stringify(rows), original);
+  console.log(
+    "PASS reversible speaker correction, account/character/date isolation, shifted log numbering, unchanged raw text",
   );
   const { MemoryCalendar } = load("components/memory/memory-calendar.tsx");
   const render = () =>

@@ -169,7 +169,9 @@ export function historyRequest(
   return { rows, prior, content, estimate };
 }
 export type HistoryRequest = ReturnType<typeof historyRequest>;
-type Request = Pick<HistoryRequest, "rows" | "prior">;
+type Request = Pick<HistoryRequest, "rows" | "prior"> & {
+  originalCount?: number;
+};
 type Row = Request["rows"][number];
 export function historyFits(
   req: HistoryRequest,
@@ -261,14 +263,14 @@ export function parseHistory(
       : recoverObjects(text);
   if (data !== undefined && !Array.isArray(data?.events))
     incomplete.push("未找到标准 events 数组。");
-  if (data !== undefined && numberId(data?.last) !== req.rows.length)
-    incomplete.push(
-      "完成标记 last 缺失或与 " + req.rows.length + " 条输入不符。",
-    );
+  const expected = req.originalCount ?? req.rows.length;
+  if (data !== undefined && numberId(data?.last) !== expected)
+    incomplete.push("完成标记 last 缺失或与 " + expected + " 条输入不符。");
+  const byNumber = new Map(req.rows.map((r) => [r.index, r]));
   const seen = new Set<string>();
   items.forEach((item, index) => {
     try {
-      events.push(validateEvent(req, item, seen));
+      events.push(validateEvent(req, item, seen, byNumber));
     } catch (err) {
       issues.push(
         "第 " +
@@ -287,6 +289,7 @@ function validateEvent(
   req: Request,
   item: unknown,
   seen: Set<string>,
+  byNumber: Map<number, Row>,
 ): CalendarMemory {
   if (!item || typeof item !== "object") invalid("事件格式错误");
   const e = { ...item } as Record<string, any>;
@@ -317,8 +320,10 @@ function validateEvent(
     invalid("日期无效");
   const rows: Row[] = e.ids.map(
     (id: number) =>
-      (Number.isInteger(id) && req.rows[id - 1]) ||
-      invalid("原文编号越界或格式错误"),
+      (Number.isInteger(id) && byNumber.get(id)) ||
+      invalid(
+        req.originalCount ? "原文编号未能唯一核对" : "原文编号越界或格式错误",
+      ),
   );
   rows.sort((a, b) => a.index - b.index);
   const first = rows[0],

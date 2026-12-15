@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getApiLogs } from "@/lib/api-log-store";
 import {
   loadNativeTimelineAsync,
@@ -43,6 +43,19 @@ export function HistoryRecovery({
   clear,
   refresh,
 }: Props) {
+  const fold = useRef<HTMLDetailsElement>(null);
+  const [original, setOriginal] = useState("");
+  useEffect(() => {
+    if (!fold.current) return;
+    if (busy) {
+      fold.current.open = false;
+      return;
+    }
+    if (latest) {
+      fold.current.open = true;
+      fold.current.scrollIntoView?.({ block: "start" });
+    }
+  }, [latest, busy]);
   const key = draftScope(scope, account);
   const [saved, setSaved] = useState<CalendarDraft[]>([]);
   const [draft, setDraft] = useState<CalendarDraft>();
@@ -172,8 +185,11 @@ export function HistoryRecovery({
     setSelected([]);
   }
   return (
-    <section className="history-rescue">
-      <strong>本地恢复 · 不调用 API</strong>
+    <details ref={fold} className="history-rescue">
+      <summary>本地恢复 · 不调用 API</summary>
+      <small>
+        整理已生成回复但未写入时，可在这里核对并恢复。只恢复经过验证的事件。
+      </small>
       <small>
         本机按角色、身份和账号保留最近 3
         次回复及对应原文。可删除暂存，不影响已写入的日历。
@@ -210,6 +226,20 @@ export function HistoryRecovery({
               8000 个字符，原文编号需要重新核对。
             </small>
             {!logs.length && <small>没有找到当前角色的整理日志。</small>}
+            {logs.length > 0 && (
+              <details>
+                <summary>编号核对失败？补充原请求</summary>
+                <small>
+                  如果后台保留了完整请求，请粘贴同一次的用户提示词（以「只整理用户与」开头），再点该条日志的「尝试恢复」。不用粘贴密钥或请求头。只在本机核对，不发送。
+                </small>
+                <textarea
+                  rows={4}
+                  value={original}
+                  onChange={(e) => setOriginal(e.target.value)}
+                  aria-label="完整整理请求"
+                />
+              </details>
+            )}
             {logs.map((log) => (
               <button
                 type="button"
@@ -228,8 +258,10 @@ export function HistoryRecovery({
                         key,
                         history,
                         loadMemoryCalendar(scope),
+                        original,
                       ),
                     );
+                    setOriginal("");
                     setShowLogs(false);
                   })
                 }
@@ -249,6 +281,13 @@ export function HistoryRecovery({
             {draft.legacy && (
               <small>
                 旧日志可能仅有前半段，已按当前原文重建编号。请展开查看来源，只勾选确认无误的事件。
+              </small>
+            )}
+            {draft.originalCount && (
+              <small>
+                原请求有 {draft.originalCount} 条，已逐条核对{" "}
+                {draft.rows.length}{" "}
+                个编号。未核对的编号和涉及旧事件更新的项目会跳过。
               </small>
             )}
             {draft.truncated && draft.legacy && (
@@ -351,6 +390,6 @@ export function HistoryRecovery({
         )}
       </fieldset>
       {message && <p role="status">{message}</p>}
-    </section>
+    </details>
   );
 }

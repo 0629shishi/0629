@@ -173,6 +173,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       if(!window.confirm(estimate+"。\n将调用记忆总结 API（"+api.defaultModel+"）最多 1 次，按服务商计费。估算可能有偏差，截断也可能计费。不会自动拆批、重试或续写。继续吗？")){
         setNotice("已取消，调用 0 次。"); return;
       }
+      setLatest(undefined);
       setNotice("正在整理，1 次请求。停止不能撤销已产生的消耗。");
       const result=await simpleLLMCall(api,[{role:"user",content:request.content}],{signal:controller.signal,label:"整理日历记忆",max_tokens:output});
       if(controller.signal.aborted)return;
@@ -201,7 +202,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       }
       setLatest(cached?undefined:draft);
       setEntries(history);
-      setNotice("已整理 "+candidates.length+" 条记录，写入 "+written+" 个事件。"+cacheMessage);
+      setNotice("已整理 "+candidates.length+" 条记录，写入 "+written+" 个事件。");
     } catch (error) { if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : "整理失败。"); }
     finally { if(controller.signal.aborted)setNotice("已停止，不自动重试。"); setWorking(false); scanner.current = null; setState(loadMemoryCalendar(scope)); }
   };
@@ -367,7 +368,6 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       </>}
       {panel === "scan" && <>
         {notice&&<p role="status">{notice}</p>}
-        <HistoryRecovery key={draftScope(scope,account)} account={account} scope={scope} busy={working} latest={latest} clear={()=>setLatest(undefined)} refresh={setEntries}/>
         <strong>新请求 · 可能计费</strong>
         <small>本地扫描，确认后最多调用一次记忆总结 API。剧情只读已有摘要。只发规则、相关事件简讯和所选记录，不附完整人设。请按当前模型填写限额。</small>
         <div className="memory-calendar-pills">{eligible.map(t=><button key={t.id} type="button" disabled={working} aria-pressed={scanTags.includes(t.id)} onClick={()=>setScanTags(toggle(scanTags,t.id))}>{t.icon} {t.name}</button>)}</div>
@@ -382,6 +382,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
         <label>输出上限（Token）<input type="number" min="1" disabled={working} placeholder="按模型和预算填写" value={outputLimit} onChange={e=>setOutputLimit(e.target.value)}/></label>
         {working ? <button type="button" onClick={() => scanner.current?.abort()}>停止整理</button>
           : <button type="button" disabled={!scanTags.length || (!!dateFrom && !!dateTo && dateFrom > dateTo)} onClick={() => void scan()}>扫描历史</button>}
+        <HistoryRecovery key={draftScope(scope,account)} account={account} scope={scope} busy={working} latest={latest} clear={()=>setLatest(undefined)} refresh={setEntries}/>
       </>}
     </div>}
     {active && <form className="memory-calendar-panel" aria-label="日历记录详情" onSubmit={event => {

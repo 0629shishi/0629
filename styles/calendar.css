@@ -1656,12 +1656,13 @@
 .holiday-options dt {font-weight:600}
 .holiday-options dd {margin:0}
 .history-rescue {background:color-mix(in srgb,var(--mc-tint) 7%,transparent); padding:12px; border-radius:15px; line-height:1.55}
-.history-rescue fieldset,.history-rescue {display:grid; grid-template-columns:minmax(0,1fr); gap:8px}
+.history-rescue fieldset,.history-rescue[open] {display:grid; grid-template-columns:minmax(0,1fr); gap:8px}
 .history-rescue fieldset {padding:0; margin:0; min-width:0; border:0}
 .history-rescue small {display:block; opacity:.84}
 .history-rescue textarea {display:block;width:100%;box-sizing:border-box}
 .history-row {display:flex; gap:6px}
 .history-row button:first-child {flex:1}
+.history-rescue>summary {font-weight:600}
 .history-rescue summary {cursor:pointer; font-size:13px; padding:5px 0}
 .history-results {max-height:34dvh;overflow:auto;overscroll-behavior:contain}
 .history-results>div {padding:10px 2px;border-top:1px solid #8884}
@@ -1672,3 +1673,20 @@
 .holiday-presets .preset-buttons button {font-size:13px;min-height:34px;max-width:100%;overflow-wrap:anywhere}
 .holiday-presets .preset-buttons:first-of-type button:first-child {background:#32645b;color:white}
 .holiday-settings small,.holiday-settings dd {overflow-wrap:anywhere}
+.speaker-fold {border-radius:14px;background:#8881;padding:10px 12px;margin-bottom:10px}
+.speaker-fold summary {font-weight:600;cursor:pointer;padding:5px 0}
+.speaker-repair {display:grid;gap:10px;min-width:0;border:none;margin:0;padding:8px 0;font-size:13px;overflow-wrap:anywhere}
+.speaker-repair label,.speaker-repair small {display:block}
+.speaker-repair input[type=date],.speaker-repair select {display:block;max-width:100%;width:100%;min-width:0;box-sizing:border-box;background:transparent;color:inherit;border:1px solid #8885;padding:7px 3px;border-radius:9px}
+.speaker-repair input[type=radio] {margin-right:6px}
+.speaker-period {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.speaker-repair small {opacity:.72}
+.speaker-repair button:not(.ui-btn) {padding:6px 10px;background:#8882;border-radius:10px}
+.speaker-sample {font-size:12px;background:#8881;padding:6px 10px;border-radius:10px}
+.holiday-batch input[type=search],.holiday-batch .batch-apply{width:100%}
+.holiday-batch .batch-bar,.holiday-batch .batch-list label{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 0}
+.holiday-batch .batch-list{max-height:37dvh;overflow:auto;overscroll-behavior:contain}
+.holiday-batch .batch-list label{margin:0;min-height:44px;overflow-wrap:anywhere;border-bottom:1px solid #8883}
+.holiday-batch .batch-list small,.holiday-batch .batch-bar span{margin:0 0 0 auto;font-size:12px}
+.holiday-batch .batch-apply{margin-top:10px;padding:10px;background:#32645b;color:white}
+.holiday-batch .batch-apply:disabled{opacity:.45}
