@@ -741,15 +741,35 @@ async function checks() {
   for (const character of ["", "following", "personal"]) {
     await openHolidays(character);
     assert.equal(selection().value, "builtin-lover");
-    assert.match(document.body.textContent, /当前生效 · 恋人 · 预选主动 20 个日期/);
+    assert.match(document.body.textContent, /当前生效 · 恋人/);
+    assert.match(document.body.textContent, /预选主动 20 个日期/);
+    assert.match(document.querySelector(".holiday-effective").textContent, /允许主动 0 个日期/);
+    assert.equal(props(document.querySelector('[aria-describedby^="holiday-active-cost"]')).disabled, character !== "personal");
+    const qi = [...document.querySelectorAll(".holiday-settings article")].find(e => e.textContent.includes("七夕"));
+    assert.equal(props(qi.querySelectorAll("input")[2]).checked, true);
+    assert.match(qi.querySelector(".holiday-day-status").textContent,
+      character === "personal" ? /仅感知 · 主动已预选，未生效/ : /不感知、不主动/);
     await act(async () => selection().onChange({target: {value: "builtin-friend"}}));
     assert.match(document.body.textContent, /预览 · 朋友/);
-    assert.match(document.body.textContent, /当前生效 · 恋人 · 预选主动 20 个日期/);
+    assert.match(document.body.textContent, /当前生效 · 恋人/);
+    assert.match(document.body.textContent, /预选主动 20 个日期/);
     await act(async () => root.render(null));
     await openHolidays(character);
     assert.equal(selection().value, "builtin-lover");
   }
   await act(async () => root.render(null));
+  for (let bits = 0; bits < 64; bits++) {
+    const [aware, active, dayAware, dayActive, visible, allowSilence] =
+      Array.from({length: 6}, (_, i) => Boolean(bits & (1 << i)));
+    const rule = {aware: dayAware, active: dayActive, visible};
+    const test = { ...lover, aware, active, allowSilence, rules: { 七夕: rule, "special:date": rule } };
+    for (const key of ["七夕", "special:date"]) {
+      const access = c.effectiveHolidayRule(test, key);
+      assert.equal(access.aware, aware && dayAware);
+      assert.equal(access.active, aware && active && dayAware && dayActive);
+      assert.equal(access.visible, visible);
+    }
+  }
   const toggled = c.editRule(friend, "七夕", { active: true });
   assert.equal(c.ruleFor(toggled, "七夕").aware, true);
   assert.equal(

@@ -1646,6 +1646,11 @@
 .history-rescue {overflow-wrap:anywhere;min-width:0;scroll-margin-top:66px}
 .holiday-settings header {position:sticky; top:-20px; background:var(--c-calendar-bg); padding:12px 0; z-index:1}
 .holiday-settings fieldset {min-width:0; border:0; padding:0}
+.holiday-settings legend {font-weight:650;padding:0}
+.holiday-settings .holiday-effective {font-weight:600;margin:6px 0 12px;line-height:1.55}
+.holiday-settings .holiday-day-status {margin:5px 0 0;opacity:1;font-weight:550}
+.holiday-settings .holiday-day-status[data-level=off] {opacity:.74}
+.holiday-settings .holiday-day-status[data-level=active] {color:light-dark(#276147,#90dab5)}
 .holiday-settings summary {padding:13px 0; cursor:pointer; font-weight:600}
 .holiday-settings details {border-top:1px solid #8883; margin-top:8px}
 .holiday-settings article {padding:10px 12px; margin-bottom:6px; border-radius:14px; background:#8881}

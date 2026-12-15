@@ -14,6 +14,7 @@ import {
   config,
   festivalList,
   ruleFor,
+  effectiveHolidayRule,
   specialKey,
   type HolidayRule,
   type Policy,
@@ -128,6 +129,10 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
   }
   const templateDates = activeNames(template.settings);
   const currentDates = activeNames(p);
+  const effectiveDates = dates.map(d => ({ name: d.name, rule: effectiveHolidayRule(p, d.key) }));
+  const awareCount = new Set(effectiveDates.filter(d => d.rule.aware).map(d => d.name)).size;
+  const activeCount = new Set(effectiveDates.filter(d => d.rule.active).map(d => d.name)).size;
+  const activeEnabled = p.aware && p.active;
   const previewing = !!preview && preview.id !== preset?.id;
   const trigger = "仅在允许主动互动的日期和时段内，且小手机在前台时，才可能单独调用日历 API 判断是否联系你。";
   const cost =
@@ -135,7 +140,7 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
   const limit =
     "同一角色、用户身份和聊天账号组合当天最多判断 1 次。多个节日重合也不重复判断，不同角色分别计算。";
   const awarenessNote =
-    "私聊时会附上当天勾选「感知」的节日信息，增加输入 Token。没有私聊请求，感知本身不产生消耗。";
+    "开启后，私聊时会附上当天勾选「感知」的节日信息，增加输入 Token。没有私聊请求，感知本身不产生消耗。";
   function persist(update: Parameters<typeof changeConfig>[0], note = "") {
     setError("");
     setMessage("");
@@ -318,7 +323,7 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
         <div className="holiday-presets">
           <b>节日互动预设</b>
           <p aria-live="polite"><strong>当前生效 · {currentName}</strong> · {origin}</p>
-          <small>私聊感知{p.aware ? "已开启" : "已关闭"} · 主动互动{p.active ? "已开启" : "已关闭"}</small>
+          <small>私聊感知{p.aware ? "已开启" : "已关闭"} · 主动互动{activeEnabled ? "已开启" : "已关闭"}</small>
           <select
             aria-label="选择节日预设"
             value={template.id}
@@ -486,7 +491,12 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
           </label>
         )}
         <fieldset disabled={inherit}>
-          <small>小手机在本地核对日期，不会每天调用 API 查询节日。</small>
+          <legend>节日互动总开关</legend>
+          <small>
+            {id === "global" ? "控制所有跟随全局的角色。单独设置的角色使用各自的总开关。" :
+              inherit ? "此角色使用全局总开关。" : "控制这个角色的所有节日、生日和纪念日。"}
+            小手机在本地核对日期，不会每天调用 API 查询节日。
+          </small>
           <label>
             <input
               type="checkbox"
@@ -497,35 +507,43 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
             私聊感知节日
           </label>
           <small id="holiday-awareness-help">
-            {awarenessNote}感知不会单独调用日历 API。角色可以根据聊天内容自然提起节日。
+            关闭后，所有日期都不感知，也不会主动联系。{awarenessNote}感知不会单独调用日历 API。
           </small>
           <label>
             <input
               type="checkbox"
               aria-describedby="holiday-active-cost holiday-active-help"
-              checked={p.active}
-              onChange={() =>
-                save(
-                  { ...p, active: !p.active, aware: !p.active || p.aware, individual: true },
-                  !p.active,
-                  !p.active && !p.aware ? "开启主动互动会同时开启私聊感知。" : "",
-                )
-              }
+              checked={activeEnabled}
+              disabled={!p.aware}
+              onChange={() => {
+                if (p.aware) save({ ...p, active: !p.active, individual: true }, !p.active);
+              }}
             />{" "}
             允许主动互动
           </label>
+          <small>
+            {p.aware ? "关闭后，即使某天勾了「主动」，也不会主动联系或发起节日判断。" : "请先开启「私聊感知节日」。"}
+          </small>
           <label>
             <input
               type="checkbox"
               checked={p.allowSilence !== false}
+              disabled={!activeEnabled}
               onChange={() => save({ ...p, allowSilence: p.allowSilence === false })}
             />{" "}
             允许角色选择沉默
           </label>
+          <small>仅在允许主动互动后生效。它决定角色能否不发消息，不控制是否发起请求。</small>
           <aside id="holiday-active-cost">
-            <strong>没收到消息，也可能计费</strong>
-            <p>{trigger}</p>
-            <p>{cost}</p>
+            <strong>{activeCount ? "主动互动已开启，判断可能计费" : "当前不会发起节日主动请求"}</strong>
+            {activeCount ? (
+              <>
+                <p>{trigger}</p>
+                <p>{cost}</p>
+              </>
+            ) : (
+              <p>只有两个总开关、当天的感知和主动都开启，并选了互动方式，才可能在指定时段调用日历 API。届时即使角色沉默也可能计费。</p>
+            )}
           </aside>
           <small id="holiday-active-help">
             {limit}静音、拉黑时不触发。{id === "global" && "适用于所有跟随全局的角色。"}
@@ -538,11 +556,15 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
             <dt>主动 · 不沉默</dt>
             <dd>要求角色选择一种互动方式并生成内容。仍只判断 1 次，若返回无效或请求失败，不会付费重试。</dd>
           </dl>
-          <b>当前生效 · {currentName} · 预选主动 {currentDates.length} 个日期</b>
+          <b>当前生效 · {currentName}</b>
+          <p className="holiday-effective" aria-live="polite">
+            可感知 {awareCount} 个日期 · 允许主动 {activeCount} 个日期
+          </p>
+          <b>预选主动 {currentDates.length} 个日期</b>
           <small>
             {dates.some(d => d.key.startsWith("special:") && ruleFor(p, d.key).active) && "含已选生日和纪念日。"}
             {currentDates.join("、") || "未选择日期，不会触发判断。"}
-            {!p.active && " 主动总开关已关闭，勾选仅保存偏好。"}
+            {!activeEnabled && " 主动总开关已关闭，勾选仅保存偏好。"}
           </small>
           <b>通用互动时段</b>
           {times()}
@@ -569,12 +591,12 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
             <dt>显示</dt>
             <dd>在日历上标出这一天。免费，隐藏也不会关闭感知或主动互动。</dd>
             <dt>感知</dt>
-            <dd>私聊时让角色知道今天是什么日子，不单独发起请求。</dd>
+            <dd>感知总开关和当天「感知」都开启，私聊时才会带上这个节日。</dd>
             <dt>主动</dt>
-            <dd>允许角色主动联系你。即使没聊天，也可能单独调用日历 API 并计费。</dd>
+            <dd>两个总开关和当天「感知」「主动」都开启，才可能在指定时段调用日历 API 并计费。</dd>
           </dl>
           <small>
-            勾选主动会一并勾选感知，取消主动则保留感知。关闭感知需同时取消主动。下方选择仅在对应总开关开启后生效。
+            可以先选好日期，再开总开关。关闭总开关会保留勾选。勾选某天的「主动」会一并勾选当天「感知」，不会打开总开关。
           </small>
           {["传统节日", "二十四节气", "中外节日", "特殊日期", "生日", "纪念日"].map((group) => (
             <details key={group}>
@@ -584,12 +606,17 @@ function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySetti
                 .filter((d) => d.group === group)
                 .map(({ key, name, date }) => {
                   const r = ruleFor(p, key),
+                    effective = effectiveHolidayRule(p, key),
                     custom = !!p.rules?.[key]?.from;
                   return (
                     <article key={key + date}>
                       <strong>
                         {name} · {date.slice(5)}
                       </strong>
+                      <small className="holiday-day-status" data-level={effective.active ? "active" : effective.aware ? "aware" : "off"}>
+                        {effective.active ? "允许主动" : effective.aware ? "仅感知" : "不感知、不主动"}
+                        {r.active && !effective.active && " · 主动已预选，未生效"}
+                      </small>
                       <div>
                         {(["visible", "aware", "active"] as const).map((field) => (
                           <label key={field}>

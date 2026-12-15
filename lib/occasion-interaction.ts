@@ -2,7 +2,7 @@ import {loadCharacters} from "./character-storage";
 import {loadChatSessions,pushChatMessage,type ChatSession} from "./chat-storage";
 import {sessionMatchesChatScope,characterMatchesChatScope,resolveChatAccountUserIdentity} from "./chat-scope-storage";
 import {formatIsoDate} from "./calendar-utils";
-import {policy,todayNames,permissions,type Action} from "./calendar-occasions";
+import {policy,todayNames,permissions,effectiveHolidayRule,type Action} from "./calendar-occasions";
 import {loadApiConfigs,loadBindingConfig,resolveBinding} from "./settings-storage";
 import {isKvHydrated,kvGet,kvUpdatePersisted} from "./kv-db";
 import {changeFacingTurns,loadFacingMeetings,facingDefaultMeeting} from "./facing-storage";
@@ -11,9 +11,11 @@ const runKey="ai_phone_occasion_runs_v1";
 export function eligible(s:ChatSession,now:Date){
   const p=policy(s.contactId),time=now.toTimeString().slice(0,5);
   const within=(from:string,to:string)=>from<=time&&time<to;
-  return !s.isGroup&&!s.isMuted&&!s.isBlacklisted&&(within(p.from??"09:00",p.to??"22:00")||
-    Object.values(p.rules??{}).some(r=>r.active!==false&&within(r.from??p.from??"09:00",r.to??p.to??"22:00")))
-    &&sessionMatchesChatScope(s)&&characterMatchesChatScope(s.contactId)&&p.active;
+  if (!p.aware || !p.active || s.isGroup || s.isMuted || s.isBlacklisted) return false;
+  return Object.keys(p.rules ?? {}).some(key => {
+    const r = effectiveHolidayRule(p, key);
+    return r.active && within(r.from, r.to);
+  }) && sessionMatchesChatScope(s) && characterMatchesChatScope(s.contactId);
 }
 export function decision(raw:string,allowed:Action[]){
   try{

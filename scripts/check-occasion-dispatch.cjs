@@ -66,6 +66,27 @@ async function main() {
   });
   const c = load("lib/calendar-occasions.ts"),
     a = load("lib/occasion-interaction.ts");
+  const testScope = { characterId: "gated", identityId: "me" };
+  session = { id: "gated", contactId: "gated" };
+  action = "chat";
+  for (const [aware, active, dayAware, dayActive] of [
+    [false, false, true, true],
+    [true, false, true, true],
+    [false, true, true, true],
+    [true, true, false, false],
+    [true, true, true, false],
+    [true, true, false, true],
+  ]) {
+    await c.changeConfig(x => {
+      x.policies.global = { ...c.builtInPreset(true).settings, aware, active,
+        rules: { "520": { aware: dayAware, active: dayActive } } };
+    });
+    assert.equal(!!c.awareness(testScope, "2026-05-20"), aware && dayAware);
+    await a.tickOccasions();
+    assert.equal(requests, 0);
+    assert.equal(delivered.length, 0);
+  }
+  assert.equal(kv.kvGet("ai_phone_occasion_runs_v1"), null);
   await c.changeConfig((x) => {
     x.policies.global = {
       active: true,

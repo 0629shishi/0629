@@ -207,7 +207,7 @@ export function copyPreset(p: Policy): Policy {
   const rules = Object.fromEntries(
     Object.entries(p.rules ?? {}).map(([name, r]) => [
       name,
-      { ...r, aware: !!(r.aware || r.active) },
+      { ...r, aware: !!(r.aware ?? r.active), active: !!r.active && r.aware !== false },
     ]),
   );
   return {
@@ -363,11 +363,19 @@ export function ruleFor(p: Policy, key: string) {
   const rule = p.rules?.[key];
   return {
     visible: rule?.visible ?? true,
-    aware: !!(rule?.active || (rule?.aware ?? (!p.individual && p.aware && !key.startsWith("special:pick:")))),
-    active: !!rule?.active,
+    aware: rule?.aware ?? (!!rule?.active || (!p.individual && p.aware && !key.startsWith("special:pick:"))),
+    active: !!rule?.active && rule.aware !== false,
     from: rule?.from ?? p.from ?? "09:00",
     to: rule?.to ?? p.to ?? "22:00",
   };
+}
+// Keep saved checkboxes separate from permission to use them. Visibility and
+// silence are independent of whether a calendar request is allowed.
+export function effectiveHolidayRule(p: Policy, key: string) {
+  const saved = ruleFor(p, key);
+  const aware = !!p.aware && saved.aware;
+  const active = aware && !!p.active && saved.active && p.allow.some(a => Object.hasOwn(permissions, a));
+  return { ...saved, aware, active };
 }
 export const specialKey = (o: Occasion) => "special:" + o.id;
 export function todayNames(
@@ -395,14 +403,11 @@ export function todayNames(
     ...new Set(
       items
         .filter(({ key }) => {
-          const rule = ruleFor(p, key);
-          if (mode === "aware") return p.aware && rule.aware;
+          const rule = effectiveHolidayRule(p, key);
+          if (mode === "aware") return rule.aware;
           if (mode === "active")
             return (
-              p.active &&
-              p.aware &&
               rule.active &&
-              rule.aware &&
               rule.from <= time &&
               time < rule.to
             );
