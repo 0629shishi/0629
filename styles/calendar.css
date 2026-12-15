@@ -1677,7 +1677,8 @@
 .speaker-fold summary {font-weight:600;cursor:pointer;padding:5px 0}
 .speaker-repair {display:grid;gap:10px;min-width:0;border:none;margin:0;padding:8px 0;font-size:13px;overflow-wrap:anywhere}
 .speaker-repair label,.speaker-repair small {display:block}
-.speaker-repair input[type=date],.speaker-repair select {display:block;max-width:100%;width:100%;min-width:0;box-sizing:border-box;background:transparent;color:inherit;border:1px solid #8885;padding:7px 3px;border-radius:9px}
+.speaker-repair input[type=date],.speaker-repair input[type=text],.speaker-repair select {display:block;max-width:100%;width:100%;min-width:0;box-sizing:border-box;background:transparent;color:inherit;border:1px solid #8885;padding:7px 3px;border-radius:9px}
+.speaker-repair input[type=text] {font-size:16px;padding:8px 10px;margin-top:4px}
 .speaker-repair input[type=radio] {margin-right:6px}
 .speaker-period {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .speaker-repair small {opacity:.72}

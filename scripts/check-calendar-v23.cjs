@@ -37,7 +37,10 @@ mock("lib/short-term-assembler.ts", {
 mock("lib/settings-storage.ts", {
   resolveAuxiliaryApiConfig: () => ({ defaultModel: "mock" }),
 });
-mock("lib/chat-scope-storage.ts", { loadChatScope: () => ({}) });
+mock("lib/chat-scope-storage.ts", {
+  loadChatScope: () => ({}),
+  resolveChatAccountUserIdentity: () => ({ name: "主号" }),
+});
 mock("lib/facing-map-storage.ts", { FACING_MAP_PREFIX: "map/test" });
 mock("lib/story-storage.ts", { loadStorySessions: () => [] });
 mock("lib/api-helpers.ts", {
@@ -283,12 +286,17 @@ async function checkCalendar() {
   const original = JSON.stringify(rows);
   const groups = speaker.speakerGroups(
     rows,
-    "主号",
     "2026-12-12",
     "2026-12-12",
   );
   assert.equal(groups.length, 2);
   assert.equal(groups[1].account, "other");
+  await assert.rejects(speaker.saveSpeakers("demo", groups[0], "   "));
+  await assert.rejects(speaker.saveSpeakers("demo", groups[0], " 旧称呼 "));
+  await speaker.saveSpeakers("demo", groups[0], "  自选昵称  ");
+  assert.equal(speaker.speakerLookup("demo")("test")("msg", "旧称呼"), "自选昵称");
+  assert.equal(speaker.speakerLookup("demo")("test","other")("msg", "旧称呼"), "旧称呼");
+  await speaker.undoSpeakers("demo", speaker.corrections("demo")[0].id);
   await speaker.saveSpeakers("demo", groups[0], "主号");
   const lookup = speaker.speakerLookup("demo");
   assert.equal(lookup("test")("msg", "旧称呼"), "主号");
@@ -305,6 +313,48 @@ async function checkCalendar() {
     speaker.speakerLookup("demo")("test")("msg", "旧称呼"),
     "旧称呼",
   );
+  const { SpeakerRepair } = load("components/memory/speaker-repair.tsx");
+  const showRepair = () => act(async () => root.render(React.createElement(SpeakerRepair, {
+    characterId: "demo", current: [...rows], disabled: false, changed: () => {},
+  })));
+  await showRepair();
+  const sessions = document.querySelectorAll(".speaker-repair input[type=radio]");
+  assert.equal(sessions.length, 2);
+  await act(async () => props(sessions[0]).onChange());
+  const nickname = document.querySelector(".speaker-repair input[type=text]");
+  const submitName = document.querySelector(".speaker-repair .ui-btn-action");
+  assert.equal(nickname.value, "主号");
+  const rename = value => act(async () => props(nickname).onChange({ target: { value } }));
+  await rename("   ");
+  assert.equal(submitName.disabled, true);
+  await rename("旧称呼");
+  assert.equal(submitName.disabled, true);
+  await rename("自选昵称");
+  assert.match(document.body.textContent, /旧称呼 → 自选昵称/);
+  await act(async () => props(sessions[1]).onChange());
+  assert.equal(nickname.value, "主号");
+  await act(async () => props(sessions[0]).onChange());
+  await rename(" 自选昵称 ");
+  const originalConfirm = window.confirm;
+  let acceptName = false;
+  window.confirm = msg => {
+    assert.match(msg, /「旧称呼」修正为「自选昵称」/);
+    return acceptName;
+  };
+  const saveName = () => act(async () => { props(submitName).onClick(); await tick(); });
+  await saveName();
+  assert.equal(speaker.corrections("demo").length, 0);
+  acceptName = true;
+  await saveName();
+  assert.equal(speaker.speakerLookup("demo")("test")("msg", "旧称呼"), "自选昵称");
+  await showRepair();
+  const undo = [...document.querySelectorAll("button")].find(el => el.textContent === "撤销修正");
+  window.confirm = () => true;
+  await act(async () => { props(undo).onClick(); await tick(); });
+  window.confirm = originalConfirm;
+  assert.equal(speaker.corrections("demo").length, 0);
+  assert.equal(speaker.speakerLookup("demo")("test")("msg", "旧称呼"), "旧称呼");
+  assert.equal(calls, 0);
   assert.equal(JSON.stringify(rows), original);
   console.log(
     "PASS reversible speaker correction, account/character/date isolation, shifted log numbering, unchanged raw text",

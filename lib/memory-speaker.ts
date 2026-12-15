@@ -60,7 +60,7 @@ export type SpeakerGroup = {
   from: string;
   entries: NativeTimelineEntry[];
 };
-export function speakerGroups(entries: NativeTimelineEntry[], to: string, start: string, end: string) {
+export function speakerGroups(entries: NativeTimelineEntry[], start: string, end: string) {
   const kinds = accountKinds(),
     groups = new Map<string, SpeakerGroup>();
   for (const e of entries) {
@@ -70,7 +70,6 @@ export function speakerGroups(entries: NativeTimelineEntry[], to: string, start:
     if (
       !session ||
       !from ||
-      from === to ||
       e.preCorrectionContent ||
       e.sourceApp !== "chat" ||
       !["direct", "group"].includes(e.sourceDetail ?? "")
@@ -103,7 +102,8 @@ export function speakerGroups(entries: NativeTimelineEntry[], to: string, start:
   }));
 }
 export async function saveSpeakers(character: string, group: SpeakerGroup, to: string) {
-  if (!to.trim() || !group.entries.length || group.from === to) throw Error("没有要修正的记录");
+  to = to.trim();
+  if (!to || !group.entries.length || group.from.trim() === to) throw Error("没有要修正的记录");
   if (group.account && accountKinds().get(group.account) === "active") throw Error("使用中的小号不能修正");
   const ids = group.entries.map((e) => e.id),
     incoming = new Set(ids);
