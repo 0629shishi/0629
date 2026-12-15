@@ -4,6 +4,7 @@ import { loadCharacters } from "@/lib/character-storage";
 import {
   changeConfig,
   builtInPreset,
+  currentHolidayPreset,
   copyPreset,
   applyPresetTo,
   editRule,
@@ -24,22 +25,23 @@ import {
 import type { Scope } from "@/lib/memory-calendar";
 export { OccasionPanel } from "./special-date-panel";
 
-export function HolidaySettings({
-  scope,
-  owner,
-  year,
-  items,
-  close,
-}: {
+type HolidaySettingsProps = {
   scope: Scope;
   owner: string;
   year: number;
   items: Occasion[];
   close: () => void;
-}) {
+};
+
+export function HolidaySettings(props: HolidaySettingsProps) {
+  return <HolidaySettingsPanel key={props.scope.characterId || "global"} {...props} />;
+}
+
+function HolidaySettingsPanel({ scope, owner, year, items, close }: HolidaySettingsProps) {
+  const settings = config();
   const id = scope.characterId || "global",
     p = policy(id),
-    inherit = id !== "global" && !config().policies[id];
+    inherit = id !== "global" && !settings.policies[id];
   const target = id === "global" ? "所有跟随全局设置的角色" : owner;
   const [error, setError] = useState("");
   const list = useMemo(() => festivalList(year), [year]);
@@ -49,9 +51,14 @@ export function HolidaySettings({
       .filter((o) => o.kind !== "约定")
       .map((o) => ({ key: specialKey(o), name: o.title, date: o.date, group: o.kind })),
   ];
-  const presets = [builtInPreset(false), builtInPreset(true), ...config().presets];
-  const [presetId, choose] = useState("builtin-friend");
-  const template = presets.find((t) => t.id === presetId) ?? presets[0];
+  const presets = [builtInPreset(false), builtInPreset(true), ...settings.presets];
+  const { preset, adjusted } = currentHolidayPreset(p, presets);
+  const origin = id === "global" ? "全局设置" : inherit ? "跟随全局" : "单独设置";
+  const currentName = preset ? preset.name + (adjusted ? "（已调整）" : "")
+    : settings.policies[id] || settings.policies.global ? "自定义设置" : "默认设置";
+  const [previewId, choose] = useState<string>();
+  const preview = presets.find((t) => t.id === previewId);
+  const template = preview ?? preset ?? { id: "", name: "", settings: p };
   const builtIn = template.id.startsWith("builtin-");
   const [editing, edit] = useState<"new" | "rename">();
   const [name, setName] = useState("");
@@ -68,7 +75,7 @@ export function HolidaySettings({
   );
   const matching = batchCharacters.filter((c) => c.name.toLowerCase().includes(search.trim().toLowerCase()));
   async function applyMany() {
-    if (!batch?.length || applying) return;
+    if (!batch?.length || applying || !template.id) return;
     const characters = batchCharacters.filter((c) => batch.includes(c.id));
     const changes = characters.map((c) => {
       const before = policy(c.id);
@@ -111,6 +118,7 @@ export function HolidaySettings({
         for (const item of changes) c.policies[item.id] = item.after;
       });
       selectBatch(null);
+      choose(undefined);
       setMessage("已将「" + template.name + "」应用到 " + changes.length + " 个角色。");
     } catch {
       setError("未能保存，请重新核对设置后再试。");
@@ -119,6 +127,8 @@ export function HolidaySettings({
     }
   }
   const templateDates = activeNames(template.settings);
+  const currentDates = activeNames(p);
+  const previewing = !!preview && preview.id !== preset?.id;
   const trigger = "仅在允许主动互动的日期和时段内，且小手机在前台时，才可能单独调用日历 API 判断是否联系你。";
   const cost =
     "即使当天没私聊，系统也可能发起这次请求。若模型选择沉默，你不会收到消息，但判断用到的输入和输出 Token 仍可能计费。";
@@ -157,6 +167,7 @@ export function HolidaySettings({
       },
       reason ? "设置已保存。" : "",
     );
+    choose(undefined);
   }
   function toggleAware() {
     if (p.aware && p.active && !window.confirm("关闭私聊感知也会关闭主动互动。已选日期保留，继续吗？"))
@@ -306,16 +317,19 @@ export function HolidaySettings({
         </header>
         <div className="holiday-presets">
           <b>节日互动预设</b>
+          <p aria-live="polite"><strong>当前生效 · {currentName}</strong> · {origin}</p>
+          <small>私聊感知{p.aware ? "已开启" : "已关闭"} · 主动互动{p.active ? "已开启" : "已关闭"}</small>
           <select
             aria-label="选择节日预设"
             value={template.id}
             onChange={(e) => {
-              choose(e.target.value);
+              choose(e.target.value || undefined);
               edit(undefined);
               setMessage("");
               setError("");
             }}
           >
+            {!preset && <option value="">选择要应用的预设</option>}
             {presets.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name}
@@ -323,31 +337,38 @@ export function HolidaySettings({
               </option>
             ))}
           </select>
-          <small>
-            预选主动 {templateDates.length} 天 ·{" "}
-            {template.settings.allow.map((k) => permissions[k]).join("、") || "不互动"} ·{" "}
-            {template.settings.allowSilence === false ? "要求互动" : "允许沉默"}
-          </small>
-          <details>
-            <summary>查看预设日期</summary>
-            <small>主动并感知　{templateDates.join("、") || "无"}</small>
-            <small>
-              仅感知　
-              {dates
-                .filter((d) => {
-                  const r = ruleFor(template.settings, d.key);
-                  return r.aware && !r.active;
-                })
-                .map((d) => d.name)
-                .join("、") || "无"}
-            </small>
-            <small>
-              通用时段　{template.settings.from ?? "09:00"}–{template.settings.to ?? "22:00"}
-            </small>
-          </details>
+          {template.id && (
+            <>
+              {previewing && <small>仅预览，点击应用并确认后才会生效。</small>}
+              {!previewing && adjusted && <small>此预设已调整，重新应用会覆盖调整。</small>}
+              <small>
+                {previewing || adjusted ? "预览 · " + template.name + " · 主动日期 " + templateDates.length + " 个 · " : ""}
+                {template.settings.allow.map((k) => permissions[k]).join("、") || "不互动"} ·{" "}
+                {template.settings.allowSilence === false ? "要求互动" : "允许沉默"}
+              </small>
+              <details>
+                <summary>查看预设日期</summary>
+                <small>主动并感知　{templateDates.join("、") || "无"}</small>
+                <small>
+                  仅感知　
+                  {dates
+                    .filter((d) => {
+                      const r = ruleFor(template.settings, d.key);
+                      return r.aware && !r.active;
+                    })
+                    .map((d) => d.name)
+                    .join("、") || "无"}
+                </small>
+                <small>
+                  通用时段　{template.settings.from ?? "09:00"}–{template.settings.to ?? "22:00"}
+                </small>
+              </details>
+            </>
+          )}
           <div className="preset-buttons">
             <button
               type="button"
+              disabled={!template.id}
               onClick={() =>
                 save(
                   applyPresetTo(p, template),
@@ -365,6 +386,7 @@ export function HolidaySettings({
             </button>
             <button
               type="button"
+              disabled={!template.id}
               onClick={() => {
                 searchFor("");
                 setError("");
@@ -384,7 +406,7 @@ export function HolidaySettings({
               ＋ 保存当前为预设
             </button>
           </div>
-          {!builtIn && (
+          {!!template.id && !builtIn && (
             <div className="preset-buttons">
               <button
                 type="button"
@@ -416,7 +438,7 @@ export function HolidaySettings({
                       c.presets = c.presets.filter((t) => t.id !== template.id);
                     }, "预设已删除。");
                     edit(undefined);
-                    choose("builtin-friend");
+                    choose(undefined);
                   }
                 }}
               >
@@ -516,9 +538,10 @@ export function HolidaySettings({
             <dt>主动 · 不沉默</dt>
             <dd>要求角色选择一种互动方式并生成内容。仍只判断 1 次，若返回无效或请求失败，不会付费重试。</dd>
           </dl>
-          <b>当前预选主动 {activeNames(p).length} 个日期</b>
+          <b>当前生效 · {currentName} · 预选主动 {currentDates.length} 个日期</b>
           <small>
-            {activeNames(p).join("、") || "未选择日期，不会触发判断。"}
+            {dates.some(d => d.key.startsWith("special:") && ruleFor(p, d.key).active) && "含已选生日和纪念日。"}
+            {currentDates.join("、") || "未选择日期，不会触发判断。"}
             {!p.active && " 主动总开关已关闭，勾选仅保存偏好。"}
           </small>
           <b>通用互动时段</b>

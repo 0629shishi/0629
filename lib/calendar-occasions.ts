@@ -81,6 +81,8 @@ export type HolidayRule = {
   to?: string;
 };
 export type Policy = {
+  // Attribution only. Applied policies remain independent snapshots.
+  appliedPresetId?: string;
   allowSilence?: boolean;
   aware: boolean;
   active: boolean;
@@ -210,6 +212,7 @@ export function copyPreset(p: Policy): Policy {
   );
   return {
     ...p,
+    appliedPresetId: undefined,
     rules,
     individual: true,
     allow: [...p.allow],
@@ -221,9 +224,42 @@ export function applyPresetTo(current: Policy, preset: HolidayPreset): Policy {
   // Copy settings by value. Never turn on either master switch by applying a template.
   return {
     ...copyPreset(preset.settings),
+    appliedPresetId: preset.id,
     active: current.active && current.aware,
     aware: current.aware,
   };
+}
+
+// Older versions saved only the settings. Compare the parts a batch applies,
+// excluding master switches and the recipient's personal dates.
+function matchesPreset(current: Policy, template: Policy) {
+  if (
+    !current.individual ||
+    (current.allowSilence !== false) !== (template.allowSilence !== false) ||
+    (current.from ?? "09:00") !== (template.from ?? "09:00") ||
+    (current.to ?? "22:00") !== (template.to ?? "22:00") ||
+    [...current.allow].sort().join(",") !== [...template.allow].sort().join(",")
+  ) return false;
+  const keys = new Set([...Object.keys(current.rules ?? {}), ...Object.keys(template.rules ?? {})]);
+  for (const key of keys) {
+    if (key.startsWith("special:")) continue;
+    const actual = ruleFor(current, key);
+    const expected = ruleFor(template, key);
+    if (actual.visible !== expected.visible || actual.aware !== expected.aware ||
+        actual.active !== expected.active || actual.from !== expected.from ||
+        actual.to !== expected.to || !!current.rules?.[key]?.from !== !!template.rules?.[key]?.from)
+      return false;
+  }
+  return true;
+}
+
+export function currentHolidayPreset(current: Policy, presets: HolidayPreset[]) {
+  if (current.appliedPresetId) {
+    const preset = presets.find(t => t.id === current.appliedPresetId);
+    return { preset, adjusted: !!preset && !matchesPreset(current, preset.settings) };
+  }
+  const matches = presets.filter(t => matchesPreset(current, t.settings));
+  return { preset: matches.length === 1 ? matches[0] : undefined, adjusted: false };
 }
 export function editRule(p: Policy, key: string, patch: HolidayRule): Policy {
   const next = { ...p.rules?.[key], ...patch };

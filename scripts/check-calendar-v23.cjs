@@ -701,6 +701,55 @@ async function checks() {
   assert.equal(lover.aware, false);
   assert.equal(c.ruleFor(lover, "七夕").active, true);
   assert.equal(c.ruleFor(friend, "七夕").active, false);
+  const presets = [c.builtInPreset(false), c.builtInPreset(true)];
+  const activePreset = id => c.currentHolidayPreset(c.policy(id), presets);
+  assert.equal(activePreset("global").preset, undefined);
+  const oldLover = c.copyPreset(lover);
+  oldLover.aware = true;
+  oldLover.rules["special:personal"] = { active: true, aware: true };
+  await c.changeConfig(x => {
+    x.policies.global = oldLover;
+    x.policies.personal = friend;
+  });
+  assert.equal(activePreset("global").preset.id, "builtin-lover");
+  assert.equal(activePreset("following").preset.id, "builtin-lover");
+  assert.equal(activePreset("personal").preset.id, "builtin-friend");
+  assert.equal(activePreset("global").adjusted, false);
+  assert.equal(c.currentHolidayPreset({ ...oldLover, from: "08:00" }, presets).preset, undefined);
+  assert.equal(c.currentHolidayPreset({ ...lover, from: "08:00" }, presets).adjusted, true);
+  const savedPreset = { id: "custom", name: "自建", settings: c.copyPreset(lover) };
+  const choices = [...presets, savedPreset];
+  assert.equal(c.currentHolidayPreset(oldLover, choices).preset, undefined);
+  const personal = c.applyPresetTo(oldLover, savedPreset);
+  assert.equal(c.currentHolidayPreset(personal, choices).preset.id, "custom");
+  assert.equal(c.currentHolidayPreset(personal, presets).preset, undefined);
+  assert.equal(personal.aware, true);
+  assert.equal(personal.active, false);
+  await c.changeConfig(x => {
+    x.policies.global = lover;
+    x.policies.personal = oldLover;
+  });
+  assert.equal(activePreset("global").preset.id, "builtin-lover");
+  assert.equal(activePreset("personal").preset.id, "builtin-lover");
+  const { HolidaySettings } = load("components/calendar/occasions.tsx");
+  const openHolidays = characterId => act(async () => root.render(
+    React.createElement(HolidaySettings, {
+      scope: { characterId }, owner: characterId || "我", year: 2026, items: [], close: () => {},
+    }),
+  ));
+  const selection = () => props(document.querySelector('[aria-label="选择节日预设"]'));
+  for (const character of ["", "following", "personal"]) {
+    await openHolidays(character);
+    assert.equal(selection().value, "builtin-lover");
+    assert.match(document.body.textContent, /当前生效 · 恋人 · 预选主动 20 个日期/);
+    await act(async () => selection().onChange({target: {value: "builtin-friend"}}));
+    assert.match(document.body.textContent, /预览 · 朋友/);
+    assert.match(document.body.textContent, /当前生效 · 恋人 · 预选主动 20 个日期/);
+    await act(async () => root.render(null));
+    await openHolidays(character);
+    assert.equal(selection().value, "builtin-lover");
+  }
+  await act(async () => root.render(null));
   const toggled = c.editRule(friend, "七夕", { active: true });
   assert.equal(c.ruleFor(toggled, "七夕").aware, true);
   assert.equal(
