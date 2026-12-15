@@ -5,7 +5,7 @@ import { ChevronLeft, ChevronRight, MoreHorizontal, ChevronDown, Plus, Settings2
 import { buildMenstrualDayMap, loadMenstrualConfig, loadMenstrualRecords } from "@/lib/menstrual-storage";
 import { formatIsoDate, formatMonthDay, getMonthMatrix, getWeekDates, getWeekStartIso, isSameMonth, parseIsoDate } from "@/lib/calendar-utils";
 import { loadCharacters } from "@/lib/character-storage";
-import { historyRequest, historyFits, parseHistory, applyHistory, references, sourceOf, storyGroups, combine, splitEvent } from "@/lib/calendar-history";
+import { datedTitle, historyRequest, historyFits, parseHistory, applyHistory, references, sourceOf, storyGroups, combine, splitEvent } from "@/lib/calendar-history";
 import {HistoryRecovery} from "./history-recovery";
 import {draftScope,storeDraft,protectedSources,inScope,type CalendarDraft} from "@/lib/calendar-recovery";
 import { simpleLLMCall } from "@/lib/api-helpers";
@@ -269,7 +269,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
             <span className="mc-copy"><small><b>{CALENDAR_SOURCES[item.source]}</b>
               {item.startTime}{item.endTime&&item.endTime!==item.startTime&&"–"+(item.endDate?"次日 ":"")+item.endTime} {item.important && <Star size={12}/>} {(first.has(item.id)||item.first) && "首次 · "}
               {[item.status==="planned"?item.rescheduled?"已改期":"待赴约":item.status==="cancelled"?"已取消":item.status==="done"?"已完成":"",...tags.filter(t=>item.tags.includes(t.id)).map(t=>t.name)].filter(Boolean).join(" · ")}
-            </small><span>{item.title}</span></span>
+            </small><span>{item.id.startsWith("history:") || item.id.startsWith("recovered:") ? datedTitle(item) : item.title}</span></span>
             <ChevronDown size={16} style={{transform:open?"rotate(180deg)":undefined}}/>
           </button>
           <button type="button" aria-label={"编辑"+item.title} onClick={()=>setActive(item)}><MoreHorizontal size={18}/></button>
@@ -313,7 +313,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       </div>}
       {panel==="index" && <>
         <input type="search" placeholder="搜索日期、关键词" value={search} onChange={e=>setSearch(e.target.value)}/>
-        {results.slice(0,indexLimit).map(i=><button type="button" key={i.id} onClick={()=>{indexScroll.current=dialog.current?.scrollTop??0;setActive(i);}}>{i.date} · {i.title}</button>)}
+        {results.slice(0,indexLimit).map(i=><button type="button" key={i.id} onClick={()=>{indexScroll.current=dialog.current?.scrollTop??0;setActive(i);}}>{datedTitle(i)}</button>)}
         {results.length>indexLimit&&<button type="button" onClick={()=>setIndexLimit(n=>n+40)}>查看更多</button>}
         {!index.length&&<p>这里会显示星标、首次经历和纪念日。</p>}
       </>}

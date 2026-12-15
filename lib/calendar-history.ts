@@ -56,6 +56,7 @@ export function historyRequest(
   matches: (e: NativeTimelineEntry) => MemoryCalendarTag[],
   state: MemoryCalendarState,
   name: string,
+  legacyFormat = false,
 ) {
   const sessions = new Map<string, number>();
   const rows = candidates
@@ -117,13 +118,14 @@ export function historyRequest(
   const rules = selected.map(({ id, name, rule }) => [id, name, rule]);
   // Store the allowed tag sets once. The wire format never needs durable identifiers.
   const sets = [...new Set(rows.map((r) => JSON.stringify(r.tags)))];
-  // Hoist repeated dates and channel metadata out of long conversations.
+  // Put the date immediately above the day's records, once per day. A long
+  // history no longer requires counting across hundreds of undated groups.
   const headers = new Map<string, number>();
   const payload = rows.map((r) => {
     const header = JSON.stringify([
       r.source,
       r.session,
-      r.date,
+      ...(legacyFormat ? [r.date] : []),
       sets.indexOf(JSON.stringify(r.tags)),
     ]);
     if (!headers.has(header)) headers.set(header, headers.size + 1);
@@ -143,17 +145,22 @@ export function historyRequest(
       JSON.stringify(rules) +
       "。可选标签组（从0编号）" +
       JSON.stringify(sets.map((s) => JSON.parse(s))),
-    '仅返回JSON对象 {"events":[{"ids":[1,3],"tags":["date"],"date":"YYYY-MM-DD","title":"简短标题","summary":"20至60字，保留地点、活动、礼物、首次和承诺","quote":"一小段原文","status":"record"}],"last":' +
+    (legacyFormat
+      ? '仅返回JSON对象 {"events":[{"ids":[1,3],"tags":["date"],"date":"YYYY-MM-DD","title":"简短标题","summary":"20至60字，保留地点、活动、礼物、首次和承诺","quote":"一小段原文","status":"record"}],"last":'
+      : '每个标题抄录所引首条记录上方最近的日期，跨夜取开始日，约定按约定日。仅返回JSON对象 {"events":[{"ids":[1,3],"tags":["date"],"title":"YYYY-MM-DD｜符合标签的简短标题","summary":"20至60字，保留地点、活动、礼物、首次和承诺","quote":"一小段原文","status":"record"}],"last":') +
       rows.length +
       "}。ids用记录编号，可不连续；tags用各条共同允许的标签id，可多选。除record外均须含plan。status为record/planned/done/cancelled/rescheduled。无匹配events为空数组，读完全部才写last。",
     hints.length
       ? "若确实补充以下事件，加字段update填旧事件编号。[编号,场次,日期,状态,标题]" +
         JSON.stringify(hints)
       : "",
-    "分组从1编号[来源,场次,日期,标签组号]" +
+    (legacyFormat ? "分组从1编号[来源,场次,日期,标签组号]" : "分组从1编号[来源,场次,标签组号]") +
       JSON.stringify([...headers.keys()].map((h) => JSON.parse(h))),
     "记录[编号,分组号,时间,作者,正文]\n" +
-      payload.map((r) => JSON.stringify(r)).join("\n"),
+      payload.map((r, i) => {
+        const day = rows[i].date;
+        return (!legacyFormat && day !== rows[i - 1]?.date ? day + "\n" : "") + JSON.stringify(r);
+      }).join("\n"),
   ]
     .filter(Boolean)
     .join("\n");
@@ -169,6 +176,24 @@ export function historyRequest(
   return { rows, prior, content, estimate };
 }
 export type HistoryRequest = ReturnType<typeof historyRequest>;
+
+// One date on the wire. Keep the title editable without baking in a stale date.
+export function datedTitle(item: Pick<CalendarMemory, "date" | "title">) {
+  return item.date + "｜" + item.title;
+}
+
+function splitDatedTitle(item: unknown) {
+  if (!item || typeof item !== "object") return item;
+  const row = item as Record<string, unknown>;
+  const title = row.title ?? row["标题"];
+  if (typeof title !== "string") return item;
+  const prefix = title.trim().match(/^(\d{4}-\d{2}-\d{2})\s*[｜|]\s*(.*)$/s);
+  if (!prefix) return item;
+  const prior = row.date ?? row["日期"];
+  // Two disagreeing dates cannot be silently promoted to a verified record.
+  if (prior && prior !== prefix[1]) return { ...row, date: "" };
+  return { ...row, date: prefix[1], title: prefix[2].trim() };
+}
 type Request = Pick<HistoryRequest, "rows" | "prior"> & {
   originalCount?: number;
 };
@@ -270,7 +295,8 @@ export function parseHistory(
     incomplete.push("完成标记 last 缺失或与 " + expected + " 条输入不符。");
   const byNumber = new Map(req.rows.map((r) => [r.index, r]));
   const seen = new Set<string>();
-  items.forEach((item, index) => {
+  items.forEach((raw, index) => {
+    const item = splitDatedTitle(raw);
     try {
       events.push(validateEvent(req, item, seen, byNumber));
     } catch (err) {

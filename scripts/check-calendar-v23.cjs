@@ -80,6 +80,16 @@ async function checkCalendar() {
     status: "record",
   };
   const json = (e = event) => JSON.stringify({ last: 2363, events: [e] });
+  const prefixed = { ...event, date: undefined, title: "2026-12-12｜游乐园约会" };
+  assert.match(req.content, /YYYY-MM-DD｜符合标签的简短标题/);
+  const parsed = h.parseHistory(req, json(prefixed)).events[0];
+  assert.equal(parsed.date, event.date);
+  assert.equal(parsed.title, event.title);
+  assert.equal(h.datedTitle(parsed), prefixed.title);
+  assert.equal(h.datedTitle({ ...parsed, date: "2026-12-11" }), "2026-12-11｜游乐园约会");
+  for (const title of ["2026-11-12｜旧日", "2026-11-31｜无效"]) {
+    assert.equal(h.parseHistory(req, json({ ...prefixed, title })).events.length, 0);
+  }
   for (const e of [
     { ids: [1, 5] },
     { ids: [1, 9999] },
@@ -91,6 +101,13 @@ async function checkCalendar() {
       1,
     );
   const recovery = load("lib/calendar-recovery.ts");
+  const crossed = h.historyRequest([
+    timeline[0], {...timeline[2], timestamp:"2026-12-13T00:05:00"},
+  ], tags, () => tags, state, "甲");
+  assert.match(crossed.content,/\n2026-12-12\n\[1,.*\n2026-12-13\n\[2,/);
+  const midnight = h.parseHistory(crossed, JSON.stringify({last:2,events:[{...prefixed,ids:[1,2]}]}));
+  assert.equal(midnight.events[0].date, "2026-12-12");
+  assert.equal(midnight.events[0].endDate, "2026-12-13");
   const logs = load("lib/api-log-store.ts");
   const id = recovery.draftScope(scope, null);
   const repeated = JSON.stringify({
@@ -106,8 +123,15 @@ async function checkCalendar() {
   const log = logs.getApiLogs().at(-1);
   assert.match(log.rawResponse, /日志截断/);
   const old = recovery.legacyDraft(log, "甲", id, timeline, state);
+  const previous = h.historyRequest(timeline, tags, () => tags, state, "甲", true);
+  const older = recovery.legacyDraft({ ...log, messages: [{content: previous.content}] }, "甲", id, timeline, state);
+  assert.equal(older.rows.length, timeline.length);
   assert.ok(old.truncated);
   assert.equal(h.parseHistory(old, old.raw).events.length, 1);
+  const mismatch = { ...old, raw: json({ ...prefixed, title:"2026-11-12｜游乐园约会" }) };
+  const checkDate = recovery.recoveryPreview(mismatch, mismatch.raw, state);
+  assert.equal(checkDate.suggestions.get(checkDate.events[0].id), event.date);
+  assert.equal(checkDate.events[0].date,"2026-11-12");
   assert.throws(() => recovery.legacyDraft(log, "乙", id, timeline, state));
   const shifted = recovery.legacyDraft(log, "甲", id, timeline.slice(1), state);
   assert.equal(shifted.originalCount, 2363);
@@ -131,6 +155,23 @@ async function checkCalendar() {
   assert.equal(unlinked.source, "manual");
   assert.equal(unlinked.title, event.title);
   assert.equal(unlinked.summary, event.summary);
+  const wrong = { ...event, date: "2026-11-30", quote: "一起去坐摩天轮" };
+  const wrongDay = recovery.recoveryPreview(missing, json(wrong), state).events[0];
+  const evidence = [{...timeline[2], content: "我们一起去坐摩天轮。"}];
+  const dateHints = rows => recovery.recoveryDates([wrongDay], [json(wrong)], rows, state);
+  assert.deepEqual(dateHints(evidence).get(wrongDay.id), { date: event.date, quote: wrong.quote });
+  assert.equal(dateHints([...evidence, ...evidence]).size, 0);
+  assert.equal(dateHints([]).size, 0);
+  const corrected = {...state, records: [{...wrongDay}]};
+  const edit = new Map([[wrongDay.id, event.date]]);
+  assert.equal(recovery.applyRecoveryDates(corrected, [wrongDay], edit), 1);
+  assert.deepEqual(corrected.records[0], {...wrongDay, date: event.date});
+  assert.throws(() => recovery.applyRecoveryDates(corrected, [wrongDay], edit));
+  assert.equal(recovery.recoveryPreview(missing, json(wrong), corrected).events.length, 0);
+  assert.equal(recovery.recoveryDates(corrected.records, [json(wrong)], evidence, corrected).size, 0);
+  const duplicates = {...state, records:[{...wrongDay}, {...unlinked}]};
+  assert.throws(() => recovery.applyRecoveryDates(duplicates, [wrongDay], edit));
+  assert.equal(duplicates.records[0].date, wrong.date);
   assert.deepEqual(unlinked.tags, event.tags);
   assert.equal(
     cal.getCalendarRecords(scope, { ...state, records: [unlinked] }, [])[0].id,
@@ -516,6 +557,16 @@ async function checkCalendar() {
   assert.deepEqual(after.records[0], before.records[0]);
   assert.equal(after.records[1].source, "manual");
   await click(find("关闭预览"));
+  await click(find("核对已补回的日期"));
+  await change(document.querySelector('[aria-label="修改日期 海边散步"]'), "2026-12-10");
+  const originalDateConfirm = window.confirm;
+  window.confirm = () => false;
+  await click(find("保存 1 项日期修改"));
+  assert.equal(cal.loadMemoryCalendar(scope).records[1].date, localItem.date);
+  window.confirm = () => true;
+  await click(find("保存 1 项日期修改"));
+  window.confirm = originalDateConfirm;
+  assert.deepEqual(cal.loadMemoryCalendar(scope).records[1], {...after.records[1], date:"2026-12-10"});
   await click(find("粘贴模型回复"));
   await change(
     document.querySelector('[aria-label="模型整理结果"]'),
@@ -530,7 +581,8 @@ async function checkCalendar() {
     ]),
   );
   await click(find("本地预览"));
-  assert.equal(document.querySelectorAll(".history-results input").length, 1);
+  assert.equal(document.querySelectorAll(".history-results input[type=checkbox]").length, 1);
+  assert.equal(document.querySelectorAll(".history-results input[type=date]").length, 1);
   assert.match(
     document.querySelector(".history-results").textContent,
     /去看海/,

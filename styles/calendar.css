@@ -1721,6 +1721,7 @@ dialog.chat-date::backdrop {background:#0005}
 .history-rescue button {white-space:normal;overflow-wrap:anywhere;min-width:0}
 .history-rescue>fieldset>button {width:100%}
 .history-rescue .history-results label {display:block;line-height:1.6;font-weight:600}
+.history-rescue .history-results input[type=date] {display:block;background:transparent;color:inherit;border:1px solid #8886;border-radius:8px;padding:5px 8px;min-width:0;max-width:100%;box-sizing:border-box;font-size:16px}
 .history-rescue input[type=checkbox] {margin-right:6px;vertical-align:middle}
 .history-rescue .history-results p {margin:4px 0;font-size:13px;white-space:pre-wrap}
 .history-rescue .history-results {padding:0 6px;background:color-mix(in srgb,currentColor 3%,transparent);border-radius:10px}

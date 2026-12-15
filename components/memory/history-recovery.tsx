@@ -5,9 +5,13 @@ import { getApiLogs, type DebugInfo } from "@/lib/api-log-store";
 import { loadNativeTimelineAsync, type NativeTimelineEntry } from "@/lib/short-term-assembler";
 import { loadChatScope } from "@/lib/chat-scope-storage";
 import { loadCharacters } from "@/lib/character-storage";
-import { references } from "@/lib/calendar-history";
-import { calendarTags, loadMemoryCalendar, updateMemoryCalendar, type Scope } from "@/lib/memory-calendar";
+import { datedTitle, references } from "@/lib/calendar-history";
+import { calendarDate, calendarTags, loadMemoryCalendar, updateMemoryCalendar, type Scope } from "@/lib/memory-calendar";
 import {
+  independentEvents,
+  recoveryDates,
+  applyRecoveryDates,
+  type DateEvidence,
   draftScope,
   listDrafts,
   deleteDraft,
@@ -38,7 +42,9 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
   const [selected, select] = useState<string[]>([]);
   const [message, notice] = useState("");
   const [loading, wait] = useState(false);
-  const [mode, setMode] = useState<"home" | "logs" | "paste">("home");
+  const [mode, setMode] = useState<"home" | "logs" | "paste" | "dates">("home");
+  const [hints, setHints] = useState(new Map<string, DateEvidence>());
+  const [dates, setDates] = useState(new Map<string, string>());
   const [revision, reload] = useState(0);
   const [onlyContent, only] = useState(false);
   const [pasted, paste] = useState("");
@@ -50,9 +56,8 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
     [state, draft, onlyContent],
   );
   const sources = useMemo(() => new Map(draft?.rows.map((r) => [r.id, r])), [draft]);
-  const logs = useMemo(
-    () =>
-      mode === "logs" && name
+  const readLogs = () =>
+      name
         ? getApiLogs()
             .filter(
               (l) =>
@@ -62,10 +67,17 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                 l.messages?.[0]?.content?.startsWith("只整理用户与" + name + "共同经历"),
             )
             .reverse()
-        : [],
-    [mode, name, busy],
-  );
-  function open(item?: CalendarDraft, page: "home" | "logs" | "paste" = "home") {
+        : [];
+  const logs = mode === "logs" ? readLogs() : [];
+  const independent = useMemo(() => independentEvents(state), [state]);
+  const review = useMemo(() => {
+    const rank = (e: typeof independent[number]) => !hints.has(e.id) ? 1 : hints.get(e.id)?.date === e.date ? 2 : 0;
+    return [...independent].sort((a,b) => rank(a)-rank(b) || a.date.localeCompare(b.date));
+  }, [independent, hints]);
+  const differences = review.filter(e => hints.has(e.id) && hints.get(e.id)?.date !== e.date);
+  function open(item?: CalendarDraft, page: typeof mode = "home") {
+    setHints(new Map());
+    setDates(new Map());
     setDraft(item);
     setMode(page);
     select([]);
@@ -131,10 +143,42 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
     checkAccount();
     open(legacyDraft(log, name, key, history, loadMemoryCalendar(scope)));
   }
+  function changeDate(id: string, original: string, value: string) {
+    setDates(prev => {
+      const next = new Map(prev);
+      if (original === value) next.delete(id);
+      else next.set(id, value);
+      return next;
+    });
+  }
+  async function reviewDates() {
+    const history = await current().catch(() => []);
+    checkAccount();
+    const replies = [...saved.map(d => d.raw), ...readLogs().map(l => l.rawResponse)];
+    open(undefined, "dates");
+    setHints(recoveryDates(independent, replies, history, state));
+    fold.current?.scrollIntoView?.({ block: "start" });
+  }
+  async function saveDates() {
+    if (!dates.size || !window.confirm("只修改选中的 " + dates.size + " 条独立记忆的日期？聊天原文不变。")) return;
+    let count = 0;
+    await updateMemoryCalendar(scope, data => {
+      checkAccount();
+      count = applyRecoveryDates(data, independent, dates);
+    });
+    open();
+    reload(n => n + 1);
+    notice("已修改 " + count + " 条日期，未调用 API。");
+  }
   async function save() {
     if (!draft || !report || draft.scope !== key || !selected.length) return;
     const ids = new Set(selected);
-    const pick = report.events.filter((e) => ids.has(e.id));
+    const pick = report.events.filter((e) => ids.has(e.id)).map(e => {
+      if (e.source !== "manual" || !dates.has(e.id)) return e;
+      const date = dates.get(e.id)!;
+      if (!date || calendarDate(date) !== date) throw Error("请先填写「" + e.title + "」的日期。");
+      return { ...e, date };
+    });
     const needsSource = pick.some((e) => e.source !== "manual");
     const history = needsSource ? await current().catch(() => null) : null;
     checkAccount();
@@ -207,6 +251,9 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
       <fieldset disabled={busy || loading}>
         {!draft && mode === "home" && (
           <>
+            {!!independent.length && (
+              <button type="button" onClick={() => void local(reviewDates)}>核对已补回的日期</button>
+            )}
             <button type="button" className="recover-main" onClick={() => open(undefined, "logs")}>
               从旧日志恢复
             </button>
@@ -239,6 +286,38 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                 </button>
               </div>
             ))}
+          </>
+        )}
+        {!draft && mode === "dates" && (
+          <>
+            <strong>独立记忆 · {review.length} 项，找到原文 {hints.size} 项，日期不同 {differences.length} 项</strong>
+            <small>按旧回复里的引文查找本机记录。原文日期仅供参考，可能是谈起往事的那一天。找不到唯一原文时可以自己填。已手动改过日期的记录不会自动套用建议。</small>
+            {!!differences.length && <button type="button" onClick={() => {
+              const next = new Map(dates);
+              for (const e of differences) if (!next.has(e.id)) next.set(e.id, hints.get(e.id)!.date);
+              setDates(next);
+            }}>选用全部原文日期（{differences.length}）</button>}
+            <div className="history-results">
+              {review.slice(0,limit).map(e => {
+                const hint = hints.get(e.id);
+                return <div key={e.id}>
+                  <strong>{datedTitle(e)}</strong>
+                  <small>{e.tags.map(t => tags.get(t) ?? t).join(" · ")}</small>
+                  {e.summary && <p>{e.summary}</p>}
+                  {hint ? <p>原文 {hint.date} · 「{hint.quote}」</p> : <small>请自行核对日期</small>}
+                  {hint && hint.date !== e.date && !dates.has(e.id) && (
+                    <button type="button" onClick={() => changeDate(e.id, e.date, hint.date)}>选用 {hint.date}</button>
+                  )}
+                  <label>改为<input type="date" aria-label={"修改日期 " + e.title} value={dates.get(e.id) ?? e.date}
+                    onChange={ev => changeDate(e.id, e.date, ev.target.value)} /></label>
+                  {dates.has(e.id) && <button type="button" onClick={() => changeDate(e.id, e.date, e.date)}>取消这项修改</button>}
+                </div>;
+              })}
+              {review.length > limit && <button type="button" onClick={() => more(n => n + 40)}>显示更多</button>}
+            </div>
+            <button type="button" className="recover-main" disabled={!dates.size || [...dates.values()].some(v => !v)}
+              onClick={() => void local(saveDates)}>保存 {dates.size} 项日期修改</button>
+            <button type="button" onClick={() => open()}>返回恢复首页</button>
           </>
         )}
         {!draft && mode === "logs" && (
@@ -339,6 +418,7 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                       checked={onlyContent}
                       onChange={(e) => {
                         only(e.target.checked);
+                        setDates(new Map());
                         select([]);
                         notice("");
                       }}
@@ -365,13 +445,23 @@ export function HistoryRecovery({ scope, account, busy, latest, clear, refresh }
                             )
                           }
                         />
-                        {e.date} · {e.title}
+                        {datedTitle({ ...e, date: dates.get(e.id) || e.date })}
                       </label>
                       <small>
                         {e.source === "manual" ? "独立记忆" : "已关联原文"} ·{" "}
                         {e.tags.map((id) => tags.get(id) ?? id).join("、")}
                       </small>
                       {e.summary && <p>{e.summary}</p>}
+                      {report.suggestions.has(e.id) && (
+                        <button type="button" onClick={() => changeDate(e.id, e.date, report.suggestions.get(e.id)!)}>
+                          模型日期 {e.date} · 选用原文日期 {report.suggestions.get(e.id)}
+                        </button>
+                      )}
+                      {e.source === "manual" && (
+                        <label>日期待核对<input type="date" aria-label={"补回日期 " + e.title}
+                          value={dates.get(e.id) ?? e.date}
+                          onChange={ev => changeDate(e.id, e.date, ev.target.value)} /></label>
+                      )}
                       {e.source !== "manual" && (
                         <details>
                           <summary>核对原文</summary>
