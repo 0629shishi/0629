@@ -54,6 +54,9 @@ const first = {
     c.dates[cal.dateKey(scope)] = [];
   });
   assert.deepEqual(memory.loadMemoryCalendar(scope).records, [first]);
+  const emptyNote={kind:"纪念日",title:"旅行",note:" 旅行 ",date:"2025-04-07"};
+  assert.equal(await dates.addSpecialDates(scope,[emptyNote]),1);
+  assert.equal(cal.occasions(scope)[0].note,undefined);
   const opts = { name: "友", today, kind: "全部", prompt: "找纪念日", invent: false };
   const rows = [
     { text: "生日是2月29日。", source: "设定", date: "" },

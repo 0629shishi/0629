@@ -48,7 +48,7 @@ export async function addSpecialDates(scope: Scope, dates: SpecialDate[]) {
         title: x.title.trim().slice(0, 60),
         kind: x.kind,
         date: x.date,
-        note: x.note?.trim().slice(0, 120) || undefined,
+        note: x.note && normalized(x.note) !== normalized(x.title) ? x.note.trim().slice(0, 120) || undefined : undefined,
         memoryId: x.memoryId,
         yearless: x.yearless || undefined,
         proposed: x.proposed || undefined,
