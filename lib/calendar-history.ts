@@ -190,6 +190,7 @@ function invalid(reason: string): never {
 }
 
 export type HistoryReport = {
+  rejected: unknown[];
   events: CalendarMemory[];
   issues: string[];
   incomplete: string[];
@@ -245,6 +246,7 @@ export function parseHistory(
   content: string,
   truncated = false,
 ): HistoryReport {
+  const rejected: unknown[] = [];
   const events: CalendarMemory[] = [],
     issues: string[] = [],
     incomplete: string[] = [];
@@ -272,6 +274,7 @@ export function parseHistory(
     try {
       events.push(validateEvent(req, item, seen, byNumber));
     } catch (err) {
+      rejected.push(item);
       issues.push(
         "第 " +
           (index + 1) +
@@ -282,7 +285,7 @@ export function parseHistory(
   });
   if (!items.length && incomplete.length)
     incomplete.push("没有提取到完整事件，未写入。");
-  return { events, issues, incomplete };
+  return { events, issues, incomplete, rejected };
 }
 
 function validateEvent(

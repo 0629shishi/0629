@@ -187,7 +187,7 @@ export function MemoryCalendar({ characterId, identityId, timeline }: { characte
       const report=parseHistory(draft,draft.raw,draft.truncated);
       if(report.incomplete.length||report.issues.length){
         setLatest(draft);
-        setNotice("已请求 1 次，可能已计费。可核对 "+report.events.length+" 项，异常 "+report.issues.length+" 项。"+(report.incomplete[0]??"")+"请在下方核对结果。未自动重试。"+cacheMessage);
+        setNotice("已请求 1 次，可能已计费。回复未能全部核对，暂未自动写入。请在下方「本地恢复」里勾选想保留的事件。未自动重试。"+cacheMessage);
         return;
       }
       let written=0;

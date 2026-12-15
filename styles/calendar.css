@@ -1643,7 +1643,7 @@
 .mc-scenes article {border-top:1px solid #8882}
 .holiday-settings {overscroll-behavior:contain;box-sizing:border-box}
 .holiday-settings * {box-sizing:border-box}
-.history-rescue {overflow-wrap:anywhere;min-width:0}
+.history-rescue {overflow-wrap:anywhere;min-width:0;scroll-margin-top:66px}
 .holiday-settings header {position:sticky; top:-20px; background:var(--c-calendar-bg); padding:12px 0; z-index:1}
 .holiday-settings fieldset {min-width:0; border:0; padding:0}
 .holiday-settings summary {padding:13px 0; cursor:pointer; font-weight:600}
@@ -1716,3 +1716,11 @@ dialog.chat-date {position:fixed;margin:auto;inset:0;border:0;background:var(--c
 dialog.chat-date::backdrop {background:#0005}
 .date-panel fieldset .occasion-card {display:block}
 .date-panel fieldset .date-tags {justify-content:flex-start}
+.history-rescue .recover-main {background:var(--mc-tint,#32645b);color:white;min-height:40px;font-weight:600;padding:8px;border-radius:12px}
+.history-rescue button {white-space:normal;overflow-wrap:anywhere;min-width:0}
+.history-rescue>fieldset>button {width:100%}
+.history-rescue .history-results label {display:block;line-height:1.6;font-weight:600}
+.history-rescue input[type=checkbox] {margin-right:6px;vertical-align:middle}
+.history-rescue .history-results p {margin:4px 0;font-size:13px;white-space:pre-wrap}
+.history-rescue .history-results {padding:0 6px;background:color-mix(in srgb,currentColor 3%,transparent);border-radius:10px}
+.history-rescue [role=status] {font-weight:600;margin:6px 0}

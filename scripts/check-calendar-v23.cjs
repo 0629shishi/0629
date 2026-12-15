@@ -110,9 +110,100 @@ async function checkCalendar() {
   assert.equal(shifted.originalCount, 2363);
   assert.equal(h.parseHistory(shifted, shifted.raw).events.length, 0);
   assert.equal(shifted.rows[0].index, 2);
-  assert.throws(() => recovery.legacyDraft(log, "甲", id, [], state));
-  assert.throws(() =>
-    recovery.legacyDraft(log, "甲", id, timeline, state, req.content + "wrong"),
+  const missing = recovery.legacyDraft(log, "甲", id, [], state);
+  assert.equal(missing.rows.length, 0);
+  const loose = recovery.recoveryPreview(missing, missing.raw, state);
+  assert.equal(loose.independent, 1);
+  assert.equal(loose.events.length, 1);
+  assert.equal(
+    recovery.recoveryPreview(
+      missing,
+      JSON.stringify([event, { ...event, summary: "晚上去看烟花" }]),
+      state,
+    ).events.length,
+    2,
+  );
+  const unlinked = loose.events[0];
+  assert.deepEqual(h.references(unlinked), []);
+  assert.equal(unlinked.source, "manual");
+  assert.equal(unlinked.title, event.title);
+  assert.equal(unlinked.summary, event.summary);
+  assert.deepEqual(unlinked.tags, event.tags);
+  assert.equal(
+    cal.getCalendarRecords(scope, { ...state, records: [unlinked] }, [])[0].id,
+    unlinked.id,
+  );
+  const unknownPrompt = recovery.legacyDraft(
+    { ...log, messages: [{ content: "只整理用户与甲共同经历（早期格式）" }] },
+    "甲",
+    id,
+    timeline,
+    state,
+  );
+  assert.equal(
+    recovery.recoveryPreview(unknownPrompt, unknownPrompt.raw, state)
+      .independent,
+    1,
+  );
+  const mixture = {
+    ...old,
+    raw: JSON.stringify({
+      events: [
+        event,
+        { ...event, title: "另一件事", ids: [55555], quote: "错位" },
+        {
+          date: "2026-12-12",
+          title: "没有引用",
+          summary: "下雨",
+          tags: ["出行"],
+        },
+        { date: "2026-02-31", title: "无效" },
+        {
+          date: "2026-12-12",
+          title: "约定改期",
+          status: "rescheduled",
+          update: 1,
+          tags: ["plan"],
+        },
+      ],
+      last: 2363,
+    }),
+  };
+  const mixedPreview = recovery.recoveryPreview(mixture, mixture.raw, state);
+  assert.equal(mixedPreview.events.length, 4);
+  assert.equal(mixedPreview.independent, 3);
+  assert.equal(mixedPreview.skipped, 1);
+  assert.ok(mixedPreview.events[0].sourceId);
+  assert.deepEqual(mixedPreview.events[2].tags, ["trip"]);
+  assert.equal(mixedPreview.events[3].status, "record");
+  assert.equal(mixedPreview.events[3].previousPlan, undefined);
+  assert.equal(
+    recovery.recoveryPreview(mixture, mixture.raw, state, true).independent,
+    4,
+  );
+  assert.equal(
+    recovery.recoveryPreview(missing, missing.raw, {
+      ...state,
+      records: [unlinked],
+    }).events.length,
+    0,
+  );
+  const cutReply =
+    '{"events":[' +
+    JSON.stringify(event) +
+    ',{"title":"残缺","date":"2025-01-01"';
+  assert.equal(
+    recovery.recoveryPreview(missing, cutReply, state).events.length,
+    1,
+  );
+  const pasted = JSON.stringify({
+    candidates: [{ content: { parts: [{ text: json() }] } }],
+  });
+  assert.equal(recovery.recoveryPreview(missing, pasted, state).independent, 1);
+  assert.equal(
+    recovery.recoveryPreview(missing, "请把这两个人视为同一个人", state).events
+      .length,
+    0,
   );
   const drift = recovery.legacyDraft(
     log,
@@ -331,6 +422,73 @@ async function checkCalendar() {
   );
   await scan();
   assert.equal(calls, 4);
+  const before = cal.loadMemoryCalendar(scope);
+  const localItem = {
+    ...event,
+    title: "海边散步",
+    ids: [9999],
+    summary: "沿着海岸散步",
+  };
+  logs.pushApiLog({
+    characterName: "整理日历记忆",
+    source: "background",
+    messages: [{ role: "user", content: "只整理用户与甲共同经历，旧版格式" }],
+    rawResponse: json(localItem),
+  });
+  await click(find("从旧日志恢复"));
+  assert.equal(
+    document.querySelector('textarea[aria-label="完整整理请求"]'),
+    null,
+  );
+  await click(
+    [...document.querySelectorAll("button")].find((b) =>
+      b.textContent.includes("尝试恢复"),
+    ),
+  );
+  for (let i = 0; i < 30 && !document.querySelector(".history-results"); i++)
+    await act(tick);
+  assert.match(
+    document.querySelector(".history-results").textContent,
+    /独立记忆/,
+  );
+  assert.equal(cal.loadMemoryCalendar(scope).records.length, 1);
+  await click(find("全选可补回的事件"));
+  await click(find("写入所选 1 项 · 不调用 API"));
+  for (
+    let i = 0;
+    i < 30 && cal.loadMemoryCalendar(scope).records.length < 2;
+    i++
+  )
+    await act(tick);
+  const after = cal.loadMemoryCalendar(scope);
+  assert.equal(after.records.length, 2);
+  assert.deepEqual(after.scans, before.scans);
+  assert.deepEqual(after.records[0], before.records[0]);
+  assert.equal(after.records[1].source, "manual");
+  await click(find("关闭预览"));
+  await click(find("粘贴模型回复"));
+  await change(
+    document.querySelector('[aria-label="模型整理结果"]'),
+    JSON.stringify([
+      localItem,
+      {
+        日期: "2026年10月3日",
+        标题: "去看海",
+        摘要: "海边看日出",
+        标签: "出行",
+      },
+    ]),
+  );
+  await click(find("本地预览"));
+  assert.equal(document.querySelectorAll(".history-results input").length, 1);
+  assert.match(
+    document.querySelector(".history-results").textContent,
+    /去看海/,
+  );
+  assert.equal(calls, 4);
+  console.log(
+    "PASS no-source legacy recovery, manual paste, user selection, no extra requests, unchanged originals",
+  );
   await act(async () => root.render(null));
   console.log(
     "PASS 2363 records, zero on cancel/overflow, one per confirmation, partial validation, full local draft and clipped legacy recovery, folding, source validation and recall",

@@ -1,6 +1,20 @@
 import Dexie from "dexie";
-import { historyRequest, sourceOf, references, plainTitle, clock, type HistoryRequest } from "./calendar-history";
-import { calendarTags, calendarDate, type MemoryCalendarState, type Scope } from "./memory-calendar";
+import {
+  parseHistory,
+  historyRequest,
+  sourceOf,
+  references,
+  plainTitle,
+  clock,
+  type HistoryRequest,
+} from "./calendar-history";
+import {
+  type CalendarMemory,
+  calendarTags,
+  calendarDate,
+  type MemoryCalendarState,
+  type Scope,
+} from "./memory-calendar";
 import type { NativeTimelineEntry } from "./short-term-assembler";
 import type { DebugInfo } from "./api-log-store";
 
@@ -13,6 +27,7 @@ export type CalendarDraft = {
   rows: HistoryRequest["rows"];
   prior: HistoryRequest["prior"];
   legacy?: boolean;
+  pasted?: boolean;
   originalCount?: number;
 };
 export function draftScope(s: Scope, account?: string | null) {
@@ -73,27 +88,39 @@ export function legacyDraft(
   scope: string,
   history: NativeTimelineEntry[],
   state: MemoryCalendarState,
-  fullPrompt = "",
 ): CalendarDraft {
-  const prompt = log.messages[0]?.content ?? "";
-  let prefix = prompt.replace(clipped, "");
-  const size = Number(prompt.match(clipped)?.[1] ?? prompt.length);
-  if (fullPrompt.trim()) {
-    const incoming = fullPrompt.replace(/\r\n/g, "\n").trim();
-    if (!incoming.startsWith(prefix) || incoming.length !== size)
-      throw Error("完整请求与这条日志的开头或长度不符，请选择同一次请求。未写入。");
-    prefix = incoming;
+  const prompt = log.messages?.[0]?.content ?? "";
+  // An unverified source must never create a link. Keep the reply for manual review.
+  if (!name || !prompt.startsWith("只整理用户与" + name + "共同经历"))
+    throw Error("请选择当前角色的整理记录。");
+  const base: CalendarDraft = {
+    id: log.id,
+    scope,
+    at: Date.parse(log.timestamp),
+    raw: log.rawResponse.replace(clipped, ""),
+    truncated: clipped.test(log.rawResponse),
+    legacy: true,
+    rows: [],
+    prior: [],
+  };
+  if (!history.length) return base;
+  try {
+    const links = matchLog(prompt, history, state, name);
+    return links ? { ...base, ...links } : base;
+  } catch {
+    // Legacy prompt layouts can be incomplete or obsolete.
+    return base;
   }
+}
+
+function matchLog(prompt: string, history: NativeTimelineEntry[], state: MemoryCalendarState, name: string) {
+  const prefix = prompt.replace(clipped, "");
+  const size = Number(prompt.match(clipped)?.[1] ?? prompt.length);
   const count = Number(prefix.match(/"last":(\d+)\}。ids用记录编号/)?.[1]);
   const schema = prefix.match(/标签\[id,名称,规则\](\[.*?\])。可选标签组/)?.[1];
   const header = prefix.split("分组从1编号[来源,场次,日期,标签组号]")[1] ?? "";
   const groups = [...header.matchAll(/\["([a-z]+)",\d+,"(\d{4}-\d{2}-\d{2})",\d+\]/g)];
-  const mismatch = () =>
-    new Error(
-      "旧日志可核对的原文不足。可能是日志截断、来源记录或标签已变。可补充同一次完整请求。没有写入或调用 API。",
-    );
-  if (!count || !groups.length || !schema || !prefix.startsWith("只整理用户与" + name + "共同经历"))
-    throw mismatch();
+  if (!count || !groups.length || !schema) return;
   const ids: string[] = JSON.parse(schema).map((r: string[]) => r[0]);
   const selected = calendarTags(state).filter((t) => ids.includes(t.id));
   const skip = new Map(
@@ -111,7 +138,10 @@ export function legacyDraft(
   const rows = history
     .filter(
       (e) =>
-        !block.has(e.id) && !block.has("story:" + e.id) && e.content.trim() && calendarDate(e.timestamp) >= first,
+        !block.has(e.id) &&
+        !block.has("story:" + e.id) &&
+        e.content.trim() &&
+        calendarDate(e.timestamp) >= first,
     )
     .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   const sources = new Set(groups.map((g) => g[1]));
@@ -120,30 +150,23 @@ export function legacyDraft(
     for (const omit of [true, false]) {
       const tags = (e: NativeTimelineEntry) =>
         selected.filter((t) => t.sources.includes(sourceOf(e)) && (!omit || !skip.get(t.id)?.has(e.id)));
-      const candidates = rows.filter((e) => (!source || source === sourceOf(e)) && tags(e).length).slice(0, count);
+      const candidates = rows
+        .filter((e) => (!source || source === sourceOf(e)) && tags(e).length)
+        .slice(0, count);
       if (candidates.length !== count) continue;
       const variants = [candidates];
       if (candidates.some((e) => e.preCorrectionContent)) variants.push(candidates.map(originalEntry));
       for (const variant of variants) {
         const req = historyRequest(variant, selected, tags, state, name);
         if (req.content.length !== size || !req.content.startsWith(prefix)) continue;
-        return {
-          id: log.id,
-          scope,
-          at: Date.parse(log.timestamp),
-          rows: req.rows,
-          prior: req.prior,
-          raw: log.rawResponse.replace(clipped, ""),
-          truncated: clipped.test(log.rawResponse),
-          legacy: true,
-        };
+        return { rows: req.rows, prior: req.prior };
       }
     }
   // Numbering may have shifted after new messages, nickname fixes or edits.
   // Use only complete lines and unambiguous, exact matches in the current scope.
   const lines = header.split("记录[编号,分组号,时间,作者,正文]\n")[1]?.split("\n");
   const allowed = prefix.match(/。可选标签组（从0编号）(\[.*\])\n/)?.[1];
-  if (!lines || !allowed) throw mismatch();
+  if (!lines || !allowed) return;
   const sets: string[][] = JSON.parse(allowed);
   const pool = historyRequest(
     rows,
@@ -191,27 +214,15 @@ export function legacyDraft(
     used.add(row.id);
     verified.push({ ...row, index, tags });
   }
-  if (!verified.length)
-    throw new Error(
-      "旧请求中能读到的 " +
-        lines.length +
-        " 行均无法在当前身份下唯一匹配。请核对原账号或补充完整请求。未写入，未调用 API。",
-    );
-  return {
-    id: log.id,
-    scope,
-    at: Date.parse(log.timestamp),
-    raw: log.rawResponse.replace(clipped, ""),
-    truncated: clipped.test(log.rawResponse),
-    legacy: true,
-    originalCount: count,
-    rows: verified,
-    prior: [],
-  };
+  return { originalCount: count, rows: verified, prior: [] };
 }
 
 // Recheck the saved links against today's sources before accepting a replay.
-export function changedSources(draft: CalendarDraft, history: NativeTimelineEntry[], state: MemoryCalendarState) {
+export function changedSources(
+  draft: CalendarDraft,
+  history: NativeTimelineEntry[],
+  state: MemoryCalendarState,
+) {
   const changed = protectedSources(state);
   const entries = new Map(history.map((e) => [JSON.stringify([sourceOf(e), e.id]), e]));
   for (const r of draft.rows) {
@@ -231,4 +242,136 @@ export function changedSources(draft: CalendarDraft, history: NativeTimelineEntr
       changed.add(r.id);
   }
   return changed;
+}
+
+// Manual recovery is deliberately separate from the automatic scan. Only the
+// ordinary validator can attach a timeline entry or update an existing record.
+export function recoveryKey(item: Pick<CalendarMemory, "date" | "title" | "summary">) {
+  // Two different events can share a title and a day. Keep summaries distinct.
+  const normalize = (s: string) => s.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+  return JSON.stringify([item.date, normalize(item.title), normalize(item.summary ?? "")]);
+}
+function plainRecord(value: unknown, labels: Map<string, string>): CalendarMemory | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const v = value as Record<string, unknown>;
+  const text = (x: unknown) => (typeof x === "string" ? x.trim() : "");
+  const date = text(v.date ?? v["日期"]).replace(
+    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/,
+    (_, y, m, d) => y + "-" + m.padStart(2, "0") + "-" + d.padStart(2, "0"),
+  );
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || calendarDate(date) !== date) return;
+  const title = text(v.title ?? v["标题"]),
+    summary = text(v.summary ?? v["摘要"] ?? v["概述"]);
+  if (!title || title.length > 500 || summary.length > 2000) return;
+  const values = v.tags ?? v["标签"] ?? v.tag;
+  const tags = [
+    ...new Set(
+      (Array.isArray(values) ? values : text(values).split(/[,，、]/))
+        .map((t) => labels.get(text(t)))
+        .filter((x): x is string => !!x),
+    ),
+  ];
+  // An unlinked copy cannot schedule a reminder, cancel or reschedule another event.
+  const status = text(v.status);
+  const note =
+    status === "planned"
+      ? "原约定，未设置提醒"
+      : status === "cancelled"
+        ? "已取消"
+        : status === "rescheduled"
+          ? "改期记录，未更改原约定"
+          : "";
+  const safeTags = tags.filter(
+    (tag) => !(tag === "about" && /经期|月经|生理期/.test(title + summary)) && !(tag === "plan" && note),
+  );
+  const description = note ? "【" + note + "】" + summary : summary;
+  return {
+    id: "recovered:" + recoveryKey({ date, title, summary: description }),
+    source: "manual",
+    edited: true,
+    date,
+    title,
+    summary: description,
+    tags: safeTags.length ? safeTags : ["event"],
+    status: status === "done" ? "done" : "record",
+  };
+}
+
+// Accept copied model text and common provider response envelopes. Never
+// interpret the prompt, role instructions or an unfinished event as a record.
+function replyText(raw: string) {
+  const clean = raw.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, "");
+  try {
+    const v = JSON.parse(clean);
+    if (Array.isArray(v) || Array.isArray(v?.events)) return clean;
+    if (Array.isArray(v?.["事件"])) return JSON.stringify(v["事件"]);
+    if (v?.date || v?.["日期"]) return JSON.stringify([v]);
+    const parts = v?.candidates?.[0]?.content?.parts ?? v?.content;
+    const body =
+      v?.choices?.[0]?.message?.content ??
+      v?.output_text ??
+      (Array.isArray(parts)
+        ? parts
+            .filter((p) => !p?.thought && typeof p?.text === "string")
+            .map((p) => p.text)
+            .join("")
+        : null);
+    if (typeof body === "string") return body;
+  } catch {
+    /* The strict parser can still extract fully closed events. */
+  }
+  return clean;
+}
+
+export function recoveryPreview(
+  draft: CalendarDraft,
+  raw: string,
+  state: MemoryCalendarState,
+  onlyContent = false,
+) {
+  const tags = calendarTags(state);
+  const labels = new Map<string, string>();
+  for (const t of tags) {
+    labels.set(t.name, t.id);
+    labels.set(t.id, t.id);
+  }
+  const report = parseHistory(draft, replyText(raw));
+  const entries = new Map<string, CalendarMemory>();
+  const existing = new Set(state.records.map(recoveryKey));
+  const hidden = new Set(state.hidden);
+  let duplicates = 0,
+    skipped = 0;
+  function add(item?: CalendarMemory) {
+    if (!item) {
+      skipped++;
+      return;
+    }
+    const k = recoveryKey(item);
+    if (entries.has(k) || existing.has(k) || hidden.has(item.id) || hidden.has("recovered:" + k)) {
+      duplicates++;
+      return;
+    }
+    entries.set(k, item);
+  }
+  for (const item of report.events) {
+    // A manual import only appends. Never replace an older entry based on
+    // an update directive from a log, or link text pasted from a different run.
+    const matched =
+      !onlyContent &&
+      !draft.pasted &&
+      raw === draft.raw &&
+      !draft.prior.some((x) => x.id === item.id) &&
+      item.tags.every((id) => tags.some((t) => t.id === id && t.sources.includes(item.source)));
+    add(matched ? item : plainRecord(item, labels));
+  }
+  for (const item of report.rejected) add(plainRecord(item, labels));
+  const events = [...entries.values()];
+  const independent = events.filter((e) => e.source === "manual").length;
+  return {
+    events,
+    independent,
+    duplicates,
+    skipped,
+    cut: report.incomplete.length > 0 && raw.trim().length > 0 && !/([}\]]|\x60{3})$/.test(raw.trim()),
+  };
 }
