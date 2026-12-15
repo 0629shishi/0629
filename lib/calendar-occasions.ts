@@ -96,6 +96,10 @@ export type Occasion = {
   title: string;
   kind: "生日" | "纪念日" | "约定";
   memory?: boolean;
+  memoryId?:string;
+  note?:string;
+  yearless?:boolean;
+  proposed?:boolean;
 };
 export type HolidayPreset = { id: string; name: string; settings: Policy };
 type Config = {
@@ -285,7 +289,7 @@ export function countdown(o: Occasion, today: string) {
   const days = (Date.parse(date) - Date.parse(today)) / 86400000;
   const years = Number(date.slice(0, 4)) - Number(o.date.slice(0, 4));
   return [
-    years && o.kind !== "约定"
+    years && !o.yearless && o.kind !== "约定"
       ? years + (o.kind === "生日" ? " 岁" : " 周年")
       : "",
     days === 0
@@ -323,7 +327,7 @@ export function ruleFor(p: Policy, key: string) {
   const rule = p.rules?.[key];
   return {
     visible: rule?.visible ?? true,
-    aware: !!(rule?.active || (rule?.aware ?? (!p.individual && p.aware))),
+    aware: !!(rule?.active || (rule?.aware ?? (!p.individual && p.aware && !key.startsWith("special:pick:")))),
     active: !!rule?.active,
     from: rule?.from ?? p.from ?? "09:00",
     to: rule?.to ?? p.to ?? "22:00",
@@ -347,7 +351,8 @@ export function todayNames(
       .filter((o) => o.kind !== "约定" && occurs(o, date))
       .map((o) => ({
         key: specialKey(o),
-        name: o.title + "（" + o.kind + "）",
+        name: o.title + "（" + o.kind + "）" + (mode&&o.kind==="纪念日"&&date.slice(0,4)>o.date.slice(0,4)?" · "+(Number(date.slice(0,4))-Number(o.date.slice(0,4)))+"周年":"")+
+          (mode&&o.note?" · 往事"+JSON.stringify(o.note.slice(0,80)):""),
       })),
   ];
   return [

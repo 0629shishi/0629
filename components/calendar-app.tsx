@@ -580,7 +580,7 @@ export function PhoneCalendarApp({
         )}
 
         {showHolidays&&<HolidaySettings scope={scope} owner={selectedOwner?.name||"我"} year={Number(selectedDate.slice(0,4))} items={[...dates,...inheritedDates]} close={()=>setShowHolidays(false)}/>}
-        {showDates&&<OccasionPanel scope={scope} owner={selectedOwner?.name||"我"} selected={selectedDate} today={todayIso} items={dates} close={()=>setShowDates(false)}/>}
+        {showDates&&<OccasionPanel key={JSON.stringify([selectedKey,scope.identityId])} owners={owners} chooseOwner={key=>{setSelectedKey(key);setSelectedDate(todayIso)}} openSettings={()=>{setShowDates(false);setShowHolidays(true)}} scope={scope} owner={selectedOwner?.name||"我"} selected={selectedDate} today={todayIso} items={dates} close={()=>setShowDates(false)}/>}
         {fabMenuOpen ? <div className="calendar-fab-backdrop" onClick={() => setFabMenuOpen(false)} /> : null}
         <div className="calendar-fab-stack">
           {fabMenuOpen && selectedOwner?.ownerType === "character" ? (

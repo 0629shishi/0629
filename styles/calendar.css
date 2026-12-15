@@ -1690,3 +1690,29 @@
 .holiday-batch .batch-list small,.holiday-batch .batch-bar span{margin:0 0 0 auto;font-size:12px}
 .holiday-batch .batch-apply{margin-top:10px;padding:10px;background:#32645b;color:white}
 .holiday-batch .batch-apply:disabled{opacity:.45}
+.occasion-panel.date-panel {box-sizing:border-box; max-height:min(82dvh,740px);padding:16px 18px;overscroll-behavior:contain;line-height:1.5;overflow-wrap:anywhere}
+.date-panel * {box-sizing:border-box}
+.date-panel fieldset {padding:0; margin:0; border:0;min-width:0}
+.date-panel header {position:sticky;top:-16px;background:var(--c-calendar-bg,#fff);padding:12px 0;z-index:2;margin-bottom:8px}
+.date-panel header b {font-size:16px}
+.date-panel header small {margin:0;max-width:30%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.date-panel p {margin:8px 0;font-size:13px;white-space:pre-wrap}
+.date-panel select,.date-panel textarea,.date-panel input:not([type=checkbox]){display:block;width:100%;max-width:100%;border-radius:10px;border:1px solid #8885;padding:9px;min-height:38px;color:inherit;background:transparent;font:inherit;margin:5px 0 10px}
+.date-panel input[type=checkbox]{vertical-align:middle;margin-right:7px;accent-color:#397268}
+.date-panel details summary {padding:6px 0;cursor:pointer;font-size:13px}
+.date-panel pre {white-space:pre-wrap;word-break:break-word;max-height:30dvh;overflow:auto;font-size:12px}
+.date-panel button:disabled {opacity:.5}
+.date-panel .special-modes {display:grid;grid-template-columns:1fr;gap:8px;padding:5px 0}
+.date-panel .special-modes button {display:block;text-align:left;padding:12px 14px;border-radius:14px;font-weight:600;background:color-mix(in srgb,currentColor 5%,transparent)}
+.date-panel .special-modes small {font-size:12px;font-weight:400;margin:3px 0 0}
+.date-panel .date-tags {display:flex;flex-wrap:wrap;gap:6px}
+.date-panel .date-tags button {font-size:12px;padding:7px 10px}
+.date-panel [aria-pressed=true],.date-panel .date-primary {background:#346d65;color:white}
+.date-panel .date-primary {width:100%;padding:11px 5px;margin:8px 0;font-weight:600}
+.date-panel .fixed-next {position:sticky;bottom:0;box-shadow:0 0 0 8px var(--c-calendar-bg,#fff)}
+.date-panel .fixed-next:disabled {background:#898f8e;opacity:1}
+.date-panel [role=status] {background:#8caa9b20;padding:10px 12px;border-radius:12px}
+dialog.chat-date {position:fixed;margin:auto;inset:0;border:0;background:var(--c-calendar-bg,#fff);color:var(--c-calendar-ink,#333)}
+dialog.chat-date::backdrop {background:#0005}
+.date-panel fieldset .occasion-card {display:block}
+.date-panel fieldset .date-tags {justify-content:flex-start}
