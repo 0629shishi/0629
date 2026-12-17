@@ -40,7 +40,7 @@ export type ChatContact = {
     addedAt: string; // ISO date
 };
 
-export type ChatSession = {
+export type ChatSession = {chatAccountId?: string;
     id: string;
     /** Canonical Character.id for private chats; contactId remains the legacy relationship/session reference. */
     characterId?: string;
