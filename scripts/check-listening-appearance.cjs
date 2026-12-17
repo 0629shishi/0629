@@ -1,0 +1,107 @@
+// Storage and component integration checks; no real API requests or financial services.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const ts = require('typescript');
+require('fake-indexeddb/auto');
+const { window } = require('linkedom').parseHTML('<html><body><div id="root"></div></body></html>');
+Object.assign(global, { window, document: window.document, HTMLElement: window.HTMLElement, Node: window.Node, Event: window.Event, CustomEvent: window.CustomEvent, IS_REACT_ACT_ENVIRONMENT: true });
+const local = new Map();
+global.localStorage = window.localStorage = { getItem: key => local.get(key) ?? null, setItem: (key, value) => local.set(key, value), removeItem: key => local.delete(key), key: i => [...local.keys()][i], get length() { return local.size; } };
+global.requestAnimationFrame = cb => setTimeout(cb, 0); global.cancelAnimationFrame = clearTimeout;
+global.ResizeObserver = class { observe() {} disconnect() {} };
+window.HTMLElement.prototype.scrollIntoView = function() {};
+window.HTMLElement.prototype.scrollTo = function(value) { this.scrollTop = value.top; };
+window.HTMLElement.prototype.getBoundingClientRect = function() {
+  const top = this.dataset.testTop ? Number(this.dataset.testTop) : 0;
+  const height = this.dataset.reverseSession ? 60 : 350;
+  return { x: 0, y: top, top, bottom: top + height, left: 0, right: 390, width: 390, height };
+};
+const project = path.resolve(__dirname, '..'), resolve = Module._resolveFilename;
+Module._resolveFilename = function(request, parent, ...rest) { return resolve.call(this, request.startsWith('@/') ? path.join(project, request.slice(2)) : request, parent, ...rest); };
+for (const ext of ['.ts', '.tsx']) require.extensions[ext] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true } }).outputText, filename);
+require.extensions['.css'] = () => {};
+const load = name => require(path.join(project, name));
+function mock(name, exports) { const id = path.join(project, name); require.cache[id] = { id, filename: id, loaded: true, exports }; }
+global.fetch=()=>{throw new Error('No network in reverse notice tests');};
+let calls=0;
+const unexpected=async()=>{calls++;throw new Error('A notice / replay must not call a model');};
+mock('lib/chat-engine.ts',{sendLLMRequest:unexpected,sendLLMStreamRequest:unexpected});
+const React=require('react'),{act}=React,{createRoot}=require('react-dom/client');
+const tick=()=>new Promise(resolve=>setTimeout(resolve,20));
+async function main(){
+ const kv=load('lib/kv-db.ts');await kv.hydrateKvDb();await load('lib/settings-db.ts').hydrateSettingsDb();
+ const chat=load('lib/chat-storage.ts');await chat.hydrateChatStorage();
+ load('lib/settings-storage.ts').saveUserIdentities([{id:'user',name:'简初'}]);
+ load('lib/character-storage.ts').saveCharacters(['a','b'].map(id=>({id,name:id,persona:'',createdAt:'',updatedAt:''})));
+ const a=chat.createOrGetSession('a'), b=chat.createOrGetSession('b'),g=chat.createGroupSession('一起听',['a','b']);
+ const scope=load('lib/chat-scope-storage.ts');
+ let requests=0;window.addEventListener(chat.CHAT_REQUEST_REPLY_EVENT,e=>{requests++;e.detail.handled=true;});
+ const music=load('lib/music-control-bridge.ts');let time=0,playing=true;const track={id:'local-song',title:'测试歌曲',artist:'测试歌手',duration:100};
+ const switches=new Map(),started=[];
+ music.registerMusicControlBridge({getState:()=>({currentTrack:track,isPlaying:playing,currentTime:time,queue:[track],duration:100}),resume:()=>{playing=true;},pause:()=>{playing=false;},
+  playByQuery:(title,artist,canPlay)=>new Promise(resolve=>switches.set(title,()=>{
+   if(canPlay&&!canPlay()){resolve({ok:false});return;}
+   started.push(title);resolve({ok:true,track:{...track,id:title,title,artist}});
+  }))});
+ const together=load('lib/listen-together.ts'),lib=load('lib/listening-library.ts');
+ const invitation=together.sendListeningInvitation(a.id,track);assert.equal(invitation.status,'invited');assert.equal(requests,1);
+ assert.equal(chat.loadChatMessages(a.id).filter(m=>m.mediaType==='listening_invite').length,1);
+ together.sendListeningInvitation(a.id,track);assert.equal(requests,1,'double clicking does not duplicate the card or request');
+ together.applyListeningRoomReply('[一起听邀请:重复邀请也不能覆盖原邀请]',a.id,'a');
+ assert.equal(together.getListeningRoom().id,invitation.id);
+ assert.equal(chat.loadChatMessages(a.id).filter(m=>m.mediaType==='listening_invite').length,1);
+ assert.match(together.listeningRoomPrompt('a',a.id),/按人设/);assert.equal(together.listeningRoomPrompt('b',b.id),'');
+ together.applyListeningRoomReply(`[一起听:${invitation.id}:接受]好，一起听。`,b.id,'b');assert.equal(together.getListeningRoom().status,'invited','another chat cannot accept');
+ assert.equal(together.applyListeningRoomReply(`[一起听:${invitation.id}:接受]好，一起听。`,a.id,'a'),'好，一起听。');
+ assert.equal(together.getListeningRoom().status,'joined');assert.equal(chat.loadChatMessages(a.id).find(m=>m.mediaType==='listening_invite').mediaData.listeningInvite.response,'accepted');
+ const joinedAt=together.getListeningRoom().startedAt;
+ together.applyListeningRoomReply('[一起听邀请:慢歌|歌手]',a.id,'a');
+ together.applyListeningRoomReply('[一起听邀请:快歌|歌手]',a.id,'a');
+ switches.get('快歌')();await tick();switches.get('慢歌')();await tick();
+ assert.deepEqual(started,['快歌']);
+ assert.equal(together.getListeningRoom().id,invitation.id);
+ assert.equal(together.getListeningRoom().startedAt,joinedAt);
+ assert.equal(together.getListeningRoom().song.title,'快歌');
+ assert.equal(chat.loadChatMessages(a.id).filter(m=>m.mediaType==='listening_invite').length,1);
+ const now=Date.now;let wall=now();Date.now=()=>wall;time=5;wall+=5000;together.settleListeningTime();const heard=lib.ownListeningRank('a').milliseconds;assert.ok(heard>0);
+ playing=false;wall+=5000;together.settleListeningTime();wall+=5000;together.settleListeningTime();assert.equal(lib.ownListeningRank('a').milliseconds,heard,'paused music does not add listening time');Date.now=now;
+ together.applyListeningRoomReply('[一起听邀请:退出后的迟到歌曲]',a.id,'a');
+ together.leaveListeningRoom(a.id);switches.get('退出后的迟到歌曲')();await tick();
+ assert.equal(together.getListeningRoom(),null);
+ assert.deepEqual(started,['快歌']);
+ const decline=together.sendListeningInvitation(a.id,track);together.applyListeningRoomReply(`[一起听:${decline.id}:拒绝]现在想安静一下。`,a.id,'a');assert.equal(together.getListeningRoom().status,'declined');
+ const again=together.sendListeningInvitation(a.id,track);assert.notEqual(again.id,decline.id,'a declined invitation can be retried');together.leaveListeningRoom(a.id);
+ const group=together.sendListeningInvitation(g.id,track);together.applyListeningRoomReply(`[一起听:${group.id}:接受]`,g.id,'a','round');together.applyListeningRoomReply(`[一起听:${group.id}:拒绝]`,g.id,'b','round');
+ assert.deepEqual(together.getListeningRoom().members.map(m=>[m.characterId,m.status]),[['a','joined'],['b','declined']]);
+ together.applyListeningRoomReply('[一起听邀请:已拒绝成员选的歌]',g.id,'b');
+ assert.equal(switches.has('已拒绝成员选的歌'),false);
+ together.applyListeningRoomReply('[一起听邀请:群聊换歌]',g.id,'a');
+ switches.get('群聊换歌')();await tick();
+ assert.equal(together.getListeningRoom().id,group.id);
+ assert.equal(together.getListeningRoom().song.title,'群聊换歌');
+ assert.equal(together.getListeningRoom().members.find(m=>m.characterId==='b').status,'declined');
+ together.applyListeningRoomReply(`[一起听:${group.id}:接受]`,g.id,'b','round2');together.applyListeningRoomReply(`[一起听:${group.id}:退出]`,g.id,'a','round3');assert.equal(together.getListeningRoom().members.find(m=>m.characterId==='b').status,'joined','one member leaving keeps another member');
+ together.leaveListeningRoom(g.id);assert.equal(together.getListeningRoom().userJoined,false);together.joinGroupListeningAsUser(g.id);assert.equal(together.getListeningRoom().status,'joined');
+ together.applyListeningRoomReply(`[一起听:${group.id}:退出]`,g.id,'b','round4');together.leaveListeningRoom(g.id);
+ const owned=lib.createListeningPlaylist(a.id,'我们的歌','self');lib.editListeningPlaylist(a.id,owned.id,'self',{add:lib.songForListeningLibrary(track,'self')});assert.throws(()=>lib.editListeningPlaylist(b.id,owned.id,'self',{name:'越界'}));assert.equal(lib.loadListeningLibrary().playlists.find(p=>p.id===owned.id).songs.length,1);
+ lib.deleteListeningPlaylist(a.id,owned.id);assert.ok(!lib.loadListeningLibrary().playlists.some(p=>p.id===owned.id));
+ const beforeRequests=requests;together.applyListeningRoomReply('[一起听邀请]',a.id,'a');const offered=together.getListeningRoom();assert.equal(offered.initiator,'character');await together.respondToListeningInvitation(offered.id,a.id,false);assert.equal(requests,beforeRequests+1,'responding to a card requests just one reply');
+ chat.saveChatAppSettings({...chat.loadChatAppSettings(),globalChatUiStyle:'imessage',globalBeautyPreset:'glass',globalChatCustomCSS:'.bubble{color:red}'});
+ const appearance=load('lib/chat-beauty-preset.ts');assert.equal(appearance.resolveChatUiStyle({chatUiStyle:'classic'}),'classic');assert.equal(appearance.resolveChatBeautyPreset({beautyPreset:'classic'}),'classic');assert.equal(appearance.resolveChatUiStyle({}),'imessage');
+ const all=chat.loadChatSessions();chat.saveChatSessions(all.map(s=>s.id===a.id?{...s,customCSS:'.bubble{color:blue}',chatUiStyle:'classic',beautyPreset:'classic'}:s));
+ kv.kvSet('chat-app-custom-css','.page-header{color:pink}');
+ const React=require('react'),{act}=React,{createRoot}=require('react-dom/client');let root=createRoot(document.getElementById('root'));
+ const Global=load('components/chat/global-chat-info-settings.tsx').GlobalChatInfoSettings;
+ await act(async()=>{root.render(React.createElement(Global,{onBack(){}}));await tick();});
+ const click=async text=>act(async()=>{const button=[...document.querySelectorAll('button')].find(b=>b.textContent===text);assert.ok(button,text);button.dispatchEvent(new window.Event('click',{bubbles:true}));await tick();});
+ await click('iMessage 拟态');await click('Liquid Glass 玻璃');
+ assert.equal(chat.loadChatAppSettings().globalChatCustomCSS,'.bubble{color:red}');assert.equal(kv.kvGet('chat-app-custom-css'),'.page-header{color:pink}');assert.equal(chat.loadChatSessions().find(s=>s.id===a.id).customCSS,'.bubble{color:blue}');assert.equal(chat.loadChatSessions().find(s=>s.id===a.id).chatUiStyle,'classic');
+ await act(async()=>{root.unmount();});
+ const postcss=require('postcss');for(const file of ['styles/imessage26.css','styles/imessage-composer-polish.css','styles/chat-night.css']){postcss.parse(fs.readFileSync(path.join(project,file),'utf8')).walkRules(rule=>{if(rule.parent.type==='atrule'&&rule.parent.name.includes('keyframes'))return;assert.ok(rule.selector.includes('.character-phone-chat'),file+' must isolate character phones');assert.ok(rule.selector.includes('[data-chat-inspection]'),file+' must isolate inspection');});}
+ const template=load('lib/llm-prompt-assembler.ts');assert.match(template.formatRichMediaForHistory({mediaType:'music_share',content:'想起你了',mediaData:{musicTitle:'测试歌曲'},listeningContext:{reference:{text:'这一句歌词'}}},'你','角色'),/这一句歌词/);
+ assert.equal(calls,0);console.log('PASS listening and appearance: real invitation decisions, per-group member state, once-only requests, playback accounting, scoped playlists, real settings UI preserving CSS, theme isolation and lyric history.');
+ process.exit(0);
+}
+main().catch(error=>{console.error(error);process.exit(1);});

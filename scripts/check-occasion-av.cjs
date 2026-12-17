@@ -1,0 +1,120 @@
+const {assert,load,tick}=require("./helpers/component-test-env.cjs");
+async function main(){
+  const kv=load("lib/kv-db.ts");await kv.hydrateKvDb();
+  await load("lib/settings-db.ts").hydrateSettingsDb();
+  const c=load("lib/calendar-occasions.ts"),a=load("lib/occasion-interaction.ts");
+  for(const [day,name] of Object.entries({"2026-02-16":"除夕","2026-02-17":"春节","2026-05-20":"520","2026-05-10":"母亲节","2026-06-19":"端午节","2026-09-25":"中秋节","2026-12-22":"冬至","2026-12-25":"圣诞节"}))assert(c.festivals(day).includes(name),day);
+  const china=load("lib/calendar-china.ts");
+  for(let y=2024;y<=2036;y++){
+    const names=new Set();
+    for(let m=1;m<=12;m++)for(let d=1;d<=31;d++){
+      const mark=china.getChinaCalendarMark([y,String(m).padStart(2,"0"),String(d).padStart(2,"0")].join("-"));
+      if(mark.solarTerm)names.add(mark.solarTerm);
+    }
+    assert.equal(names.size,24);
+  }
+  assert(c.festivals("2028-12-21").includes("冬至"));
+  const scope={characterId:"one",identityId:"me"},session={contactId:"one"},now=new Date(2026,4,20,12);
+  assert.equal(c.awareness(scope,"2026-05-20"),"");
+  await c.changeConfig(x=>{x.policies.global={active:false,aware:true,allow:["gift"]};});
+  assert.match(c.awareness(scope,"2026-05-20"),/520/);
+  assert(!a.eligible(session,now));
+  await c.changeConfig(x=>{x.policies.one={active:true,aware:false,allow:["chat"]};});
+  assert.equal(c.awareness(scope,"2026-05-20"),"");
+  assert(!a.eligible(session,now),"old active-only setting requires review");
+  await c.changeConfig(x=>{x.policies.one={active:true,aware:true,individual:true,allow:["chat"],rules:{"520":{active:true,aware:true}}};});
+  assert.match(c.awareness(scope,"2026-05-20"),/520/);
+  assert(a.eligible(session,now));
+  for(const flag of ["isBlacklisted","isMuted","isGroup"])assert(!a.eligible({...session,[flag]:true},now));
+  assert(!a.eligible(session,new Date(2026,4,20,2)));
+  assert(!a.decision('{"action":"gift","text":"花"}',["chat"]));
+  assert(!a.decision('{"action":"silent","text":"花"}',["chat"]));
+  for(const action of Object.keys(c.permissions))assert.equal(a.decision(JSON.stringify({action,text:"x"}),[action]).action,action);
+  const claims=await Promise.all([1,2].map(()=>a.claim("2026-05-20","one",100000)));
+  assert.equal(claims.filter(Boolean).length,1);
+  assert(!await a.claim("2026-05-20","two",101000));
+  assert(await a.claim("2026-05-20","two",200000));
+  assert(!await a.claim("2026-05-20","one",300000));
+  const memory=load("lib/memory-calendar.ts");
+  await memory.updateMemoryCalendar(scope,s=>s.records.push({id:"date",title:"遇见",date:"2020-05-20",anniversary:true,status:"record",source:"manual",tags:[]}));
+  assert.match(c.countdown(c.occasions(scope)[0],"2026-05-19"),/6 周年 · 还有 1 天/);
+  assert.equal(c.occasions({...scope,identityId:"other"}).length,0);
+  assert(c.conflicts({date:"d",title:"14:00-15:30 见面"},{date:"d",startTime:"15:00",endTime:"16:00",title:"上课"}));
+  const tea={date:"d",title:"下午2点半到4点喝茶"};
+  assert(c.conflicts(tea,{date:"d",startTime:"15:00",endTime:"15:59",title:"上课"}));
+  assert(!c.conflicts(tea,{date:"d",startTime:"16:00",endTime:"17:00",title:"上课"}));
+  const source=load("lib/data-management/idb.ts");
+  const input={type:"kv",records:[{key:"test-list",value:'[{"id":"a","x":2},{"id":"b"}]'}]};
+  await kv.kvSetAsync("test-list",'[{"id":"a","x":1},{"id":"local"}]');
+  await source.importSource(input,false,undefined,undefined,true);
+  assert.deepEqual(JSON.parse(kv.kvGet("test-list")),[{id:"a",x:1},{id:"local"},{id:"b"}]);
+  await source.importSource(input,true,undefined,undefined,true);
+  assert.deepEqual(JSON.parse(kv.kvGet("test-list")),[{id:"a",x:2},{id:"local"},{id:"b"}]);
+  const av=load("lib/av-backup.ts"),backup=load("lib/data-management/backup.ts"),media=load("lib/media-cache-storage.ts"),db=load("lib/image-backup-records.ts"),music=load("lib/music-storage.ts"),chat=load("lib/chat-storage.ts");
+  await chat.hydrateChatStorage();
+  const audio=new Blob(["audio example"],{type:"audio/mpeg"}),ref=await media.storeMediaBlob(audio,audio.type,"audio");
+  await music.saveTrack({id:"track",title:"song",artist:"one",addedAt:"2026-01-01",duration:1},audio);
+  const row={sessionId:"s",id:"m",role:"assistant",content:"hello",createdAt:new Date().toISOString(),mediaType:"audio",mediaUrl:ref,mediaData:{synthesizedFromText:"hello"}};
+  const write=m=>db.updateImageRecord("AiPhoneChatDB","messages",row.id,()=>m);
+  await write(row);
+  assert.equal((await av.scanAv({sources:["voice"]})).count,1);
+  assert.equal((await av.scanAv({sources:["chat","other"]})).count,0);
+  await write({...row,createdAt:"2001-01-01"});
+  assert.equal((await av.scanAv({sources:["voice"],days:3})).count,0);
+  await write(row);
+  const pack=await av.exportAv(av.allAv);
+  assert.equal(pack.scan.count,1);
+  assert((await backup.readBackupManifest(pack.blob)).avPackage);
+  const holidayKey="ai_phone_occasions_v1";
+  const template={id:"custom",name:"自定义",settings:c.copyPreset(c.builtInPreset(true).settings)};
+  const sample={presets:[template],policies:{global:c.applyPresetTo(c.policy("global"),template)},dates:{u:[{id:"birthday",kind:"生日",date:"2026-08-01",title:"生日"}]}};
+  await kv.kvSetAsync(holidayKey,JSON.stringify(sample));
+  const base=await backup.createBackupBlob(["chat","apps"],{separateAv:true,separateContentImages:true});
+  const archived=(await backup.readBackupBlob(base.blob)).modules.flatMap(m=>m.sources)
+    .filter(s=>s.type==="kv").flatMap(s=>s.records).find(r=>r.key===holidayKey);
+  assert.deepEqual(JSON.parse(archived.value),JSON.parse(JSON.stringify(sample)));
+  for (const local of [true,false]) for (const overwrite of [true,false]) {
+    const other={...template,id:"local",name:"本机"};
+    for (const presets of [[],[other,{...template,name:"本机同编号"}]]) {
+      await kv.kvSetAsync(holidayKey,JSON.stringify({presets,policies:{one:other.settings},dates:{u:[{id:"localday"}]}}));
+      const restore=()=>source.importSource({type:"kv",records:[archived]},overwrite,undefined,undefined,local);
+      await restore();
+      await restore();
+      const restored=c.config();
+      assert.equal(restored.presets.length,presets.length||1);
+      assert.equal(restored.presets.find(p=>p.id==="custom").name,overwrite||!presets.length?"自定义":"本机同编号");
+      if(presets.length)assert.deepEqual(restored.presets.find(p=>p.id==="local"),JSON.parse(JSON.stringify(other)));
+      assert.equal(restored.policies.global.appliedPresetId,template.id);
+      assert(restored.policies.one);
+      assert.deepEqual(restored.dates.u.map(d=>d.id),["localday","birthday"]);
+    }
+  }
+  console.log("PASS holiday preset archive, local/cloud import, repeated merges and overwrite");
+  const combined=await backup.createBackupBlob(["chat","apps"],{separateAv:true,avPackage:av.allAv});
+  const preview=await backup.readBackupManifest(combined.blob,true);
+  assert.deepEqual(preview.avCounts,{voice:1,music:1});
+  assert.equal(preview.totalRecords,0);
+  assert(!preview.imagePackage);
+  await assert.rejects(backup.readBackupManifest(base.blob,true));
+  await assert.rejects(backup.readBackupManifest(new Blob(["broken"]),true));
+  await write(null);await music.deleteTrack("track");await media.deleteMediaRef(ref);
+  const early=await backup.importBackupBlob(combined.blob,undefined,{avOnly:true});
+  assert.equal(early.added+early.overwritten,0);
+  assert.equal((await db.readImageRecords("AiPhoneChatDB","messages")).length,0);
+  assert.equal(early.av.pending,2);
+  const filled=await backup.importBackupBlob(base.blob);
+  assert.deepEqual(filled.errors,[]);
+  assert.equal(filled.av.restored,2);
+  assert.equal(await (await music.getAudioBlob("track")).text(),"audio example");
+  const restored=(await db.readImageRecords("AiPhoneChatDB","messages"))[0].value;
+  assert.equal(await (await media.loadMediaBlob(restored.mediaUrl)).blob.text(),"audio example");
+  assert.equal((await backup.importBackupBlob(pack.blob,undefined,{avOnly:true})).av.skipped,2);
+  await write({...row,mediaUrl:"data:audio/mpeg;base64,YQ=="});
+  assert.equal((await backup.importBackupBlob(pack.blob)).av.skipped,2);
+  assert.equal((await backup.importBackupBlob(combined.blob,undefined,{overwrite:true})).av.restored,2);
+  const zip=await require("jszip").loadAsync(pack.blob);
+  zip.remove(Object.keys(zip.files).find(k=>k.endsWith(".bin")));
+  assert((await backup.importBackupBlob(await backup.generateZipBlob(zip))).errors.length);
+  console.log("PASS occasions, scope, policy, claims, AV sources/ZIP/dedup/pending/retry/overwrite/corruption");
+}
+main().then(()=>process.exit(0)).catch(e=>{console.error(e);process.exit(1);});

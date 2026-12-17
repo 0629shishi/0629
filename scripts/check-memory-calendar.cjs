@@ -1,0 +1,82 @@
+const { assert, load } = require("./helpers/component-test-env.cjs");
+
+async function main() {
+  const calendar = load("lib/memory-calendar.ts");
+  const scope = { characterId: "role", identityId: "user" };
+  const day = "2026-12-13";
+  const tag = { id: "custom:games", name: "一起打游戏", icon: "🎮", automatic: true, rule: "实际一起开黑", sources: ["chat"] };
+  await calendar.updateMemoryCalendar(scope, state => { state.mode = "smart"; state.tags.push(tag); });
+  assert.match(calendar.calendarWritePrompt(calendar.loadMemoryCalendar(scope), "chat", "开黑了", day), /custom:games/);
+  assert.doesNotMatch(calendar.calendarWritePrompt(calendar.loadMemoryCalendar(scope), "facing", "开黑了", day), /custom:games/);
+  const input = "昨天我们一起开黑了";
+  const action = { action: "record", tag: tag.id, text: "一起开黑", date: "2026-12-12", evidence: "一起开黑了" };
+  await calendar.applyCalendarReply(scope, "chat", "msg", input, day, [action]);
+  await calendar.applyCalendarReply(scope, "chat", "msg", input, day, [action]);
+  assert.equal(calendar.loadMemoryCalendar(scope).records.length, 1);
+  assert.equal(calendar.loadMemoryCalendar({ ...scope, characterId: "other" }).records.length, 0);
+  const timeline = [
+    { id: "msg", sourceApp: "chat", sourceDetail: "direct", authorType: "user", timestamp: day + "T10:00:00", content: input },
+    { id: "msg2", sourceApp: "chat", sourceDetail: "direct", authorType: "user", timestamp: day + "T18:00:00", content: "好" },
+  ];
+  let records = calendar.getCalendarRecords(scope, calendar.loadMemoryCalendar(scope), timeline);
+  assert.equal(records.filter(item => item.tags.includes("chat")).length, 1);
+  assert.equal(records.find(item => item.tags.includes(tag.id)).date, "2026-12-12");
+  assert.doesNotMatch(calendar.recallCalendar(scope, timeline, "我们一起打游戏了吗", new Set(["msg"])), /一起开黑/);
+  const planInput = "说好了明天去游乐园";
+  await calendar.applyCalendarReply(scope, "chat", "plan-source", planInput, day, [{ action: "plan", text: "去游乐园", date: "2026-12-14", evidence: planInput }]);
+  const plan = calendar.loadMemoryCalendar(scope).records.find(item => item.status === "planned");
+  const change = "改成后天吧";
+  await calendar.applyCalendarReply(scope, "chat", "change", change, day, [{ id: plan.id, action: "reschedule", date: "2026-12-15", evidence: change }]);
+  assert.equal(calendar.loadMemoryCalendar(scope).records.find(item => item.id === plan.id).date, "2026-12-15");
+  assert.deepEqual(calendar.loadMemoryCalendar(scope).records.find(item => item.id === plan.id).previousPlan, { date: "2026-12-14", status: "planned" });
+  const stream = [];
+  const put = calendar.calendarStream(value => stream.push(value));
+  ["正常回复", "<cale", "ndar_memory>", "{}"].forEach(put);
+  assert.equal(stream.join(""), "正常回复");
+  await calendar.updateMemoryCalendar(scope, state => state.hidden.push("msg"));
+  await calendar.applyCalendarReply(scope, "chat", "msg", input, day, [action]);
+  records = calendar.getCalendarRecords(scope, calendar.loadMemoryCalendar(scope), timeline);
+  assert.ok(!records.some(item => item.tags.includes(tag.id)));
+  const second = {characterId:"second",identityId:"user"};
+  assert.equal(calendar.calendarWritePrompt(calendar.loadMemoryCalendar(second),"chat",input,day),"");
+  assert.equal(calendar.recallCalendar(second,timeline,"12月聊过几天",new Set()),"");
+  await calendar.setCalendarMode(second,"smart",true);
+  assert.equal(calendar.loadMemoryCalendar(second).mode,"smart");
+  await calendar.setCalendarMode(second,"off");
+  assert.equal(calendar.getCalendarRecords(second,calendar.loadMemoryCalendar(second),timeline).length,0);
+  await calendar.setCalendarMode(second,"inherit");
+  for(const target of [scope,second])await calendar.updateMemoryCalendar(target,s=>{s.smartSources.push("group");});
+  const shared=calendar.sharedCalendar([{id:"second",name:"小雪"},{id:"role",name:"小风"}],"user","group","我们一起去了河边",day);
+  assert.ok(shared.prompt.includes("小风"));
+  assert.ok(!shared.prompt.includes("游乐园"));
+  await shared.write("msg2",[{action:"record",tag:"trip",date:day,text:"一起去了河边",participantIds:["second"],evidence:"去了河边"}]);
+  assert.ok(!calendar.loadMemoryCalendar(scope).records.some(r=>r.title.includes("河边")));
+  assert.equal(calendar.loadMemoryCalendar(second).records.length,1);
+  assert.match(calendar.recallCalendar(second,timeline,"第一次一起出去是几号",new Set()),/2026-12-13 一起去了河边/);
+  assert.equal(calendar.calendarCounts([action,action].map(a=>({...a,tags:["trip"]}))).get("trip").size,1);
+  const {React,createRoot,act,props}=require("./helpers/component-test-env.cjs");
+  const container=document.createElement("div");
+  document.body.appendChild(container);
+  const root=createRoot(container);
+  const {MemoryCalendar}=load("components/memory/memory-calendar.tsx");
+  const now=new Date().toISOString();
+  await act(async()=>{root.render(React.createElement(MemoryCalendar,{...scope,timeline:timeline.map(e=>({...e,timestamp:now}))}));});
+  const click=async node=>act(async()=>{props(node).onClick()});
+  const button=name=>[...container.querySelectorAll("button")].find(b=>b.textContent===name);
+  const chatCards=[...container.querySelectorAll("article[data-source=chat]")].filter(card=>card.textContent.includes("线上聊过"));
+  assert.equal(chatCards.length,1);
+  await click(chatCards[0].querySelector(".mc-head button"));
+  assert.match(container.querySelector(".mem-tl-card-detail").textContent,/一起开黑/);
+  await click(chatCards[0].querySelector(".mc-head button:last-child"));
+  assert.ok(container.querySelector("form"));
+  await click(button("关闭"));
+  await click(button("周历"));
+  assert.ok(container.querySelector(".memory-calendar-icon"));
+  await click(container.querySelector('[aria-label="日历记忆设置"]'));
+  await click(button("整理历史"));
+  assert.ok(button("📍 出行") && button("🎮 一起打游戏"));
+  await act(async()=>root.unmount());
+  console.log("PASS calendar tag scope, deduplication, chat-day markers, rescheduling, and hidden history.");
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

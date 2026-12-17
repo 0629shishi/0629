@@ -1,0 +1,91 @@
+export type ExtractedImage =
+  | { kind: "b64"; b64: string; mimeType?: string; revisedPrompt?: string }
+  | { kind: "url"; url: string; revisedPrompt?: string };
+
+export function cleanImageBase64(value: string): { b64: string; mimeType?: string } {
+  const match = /^data:(image\/[^;]+);base64,([\s\S]+)$/i.exec(value.trim());
+  return match ? { mimeType: match[1], b64: match[2].replace(/\s/g, "") } : { b64: value.trim() };
+}
+
+function imageString(value: string, allowBareBase64: boolean): ExtractedImage | null {
+  const text = value.trim();
+  if (/^https?:\/\//i.test(text)) return { kind: "url", url: text };
+  const image = cleanImageBase64(text);
+  if ((!allowBareBase64 && !image.mimeType) || !image.b64) return null;
+  const b64 = image.b64.replace(/\s/g, "");
+  if (b64.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null;
+  return { kind: "b64", ...image, b64 };
+}
+
+/** Read image fields shared by direct API responses and relay envelopes. */
+export function extractGeneratedImage(value: unknown, depth = 0): ExtractedImage | null {
+  if (!value || depth > 8) return null;
+  if (typeof value === "string") return imageString(value, false);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const image = typeof item === "string" ? imageString(item, true) : extractGeneratedImage(item, depth + 1);
+      if (image) return image;
+    }
+    return null;
+  }
+  if (typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const revisedPrompt = record.revised_prompt ?? record.revisedPrompt;
+  const mimeType = typeof record.mimeType === "string" && record.mimeType.startsWith("image/") ? record.mimeType : undefined;
+
+  for (const key of ["b64_json", "base64", "b64", "image", "url", "image_url", "imageUrl", "data", "images", "output", "result", "content"]) {
+    const item = record[key];
+    const image = typeof item === "string"
+      ? imageString(item, ["b64_json", "base64", "b64", "image", "result"].includes(key))
+      : extractGeneratedImage(item, depth + 1);
+    if (!image) continue;
+    const description = image.revisedPrompt ?? (typeof revisedPrompt === "string" ? revisedPrompt : undefined);
+    return image.kind === "b64"
+      ? { ...image, revisedPrompt: description, mimeType: image.mimeType ?? mimeType }
+      : { ...image, revisedPrompt: description };
+  }
+
+  return null;
+}
+
+export type ImageStreamPayload = Record<string, unknown> & { httpStatus?: number; error?: string };
+
+const RESULT_MARKER = "@@RESULT@@";
+
+/** The complete result is usable as soon as it arrives, even if the connection never closes cleanly. */
+export async function readImageStreamResult(response: Response, controller: AbortController): Promise<ImageStreamPayload> {
+  const parse = (buffer: string): ImageStreamPayload => {
+    const text = buffer.trimStart();
+    const value = JSON.parse(text.startsWith(RESULT_MARKER) ? text.slice(RESULT_MARKER.length) : text);
+    if (!value || typeof value !== "object") throw new Error("响应不是图片结果");
+    return value as ImageStreamPayload;
+  };
+  if (!response.body) return parse(await response.text());
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (;;) {
+      idleTimer = setTimeout(() => controller.abort(), 25_000);
+      const { done, value } = await reader.read();
+      clearTimeout(idleTimer);
+      if (done) break;
+      const text = decoder.decode(value, { stream: true });
+      buffer += buffer ? text : text.trimStart(); // Ignore heartbeat bytes before the result.
+      if (text.trimEnd().endsWith("}") || text.trimEnd().endsWith("]")) {
+        try { return parse(buffer); } catch { /* The current chunk may end inside the JSON. */ }
+      }
+    }
+    try {
+      return parse(buffer + decoder.decode());
+    } catch {
+      throw new Error("图片结果传输中断，未收到完整响应。上游可能已经生成图片，请先查看 API 后台。");
+    }
+  } finally {
+    clearTimeout(idleTimer);
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}

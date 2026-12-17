@@ -1,0 +1,118 @@
+.update-welcome-overlay {
+  color-scheme: light dark;
+  --me-paper: light-dark(#fafafa,#191919);
+  --me-ink: light-dark(#171717,#f4f4f4);
+  --me-secondary: light-dark(#545454,#bebebe);
+  --me-rule: light-dark(#cfcfcf,#474747);
+  --me-quiet: light-dark(#ededed,#292929);
+  --me-action: light-dark(#181818,#f0f0f0);
+  --me-action-ink: light-dark(#ffffff,#151515);
+  --me-serif: "Songti SC", "Noto Serif CJK SC", "Noto Serif SC", SimSun, serif;
+  color: var(--me-ink);
+  z-index: 20000;
+  box-sizing: border-box;
+  background: #141414a6;
+  padding: max(12px, env(safe-area-inset-top)) 10px max(12px, env(safe-area-inset-bottom));
+  font: 15px/1.75 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.update-welcome-overlay * { box-sizing: border-box; }
+.update-welcome-overlay .momo-welcome-sheet {
+  width: min(420px, 100%);
+  max-width: none;
+  max-height: min(90dvh, 740px);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  margin: auto;
+  overflow: hidden;
+  border: 1px solid var(--me-rule);
+  border-radius: 19px;
+  background: var(--me-paper);
+}
+.update-welcome-overlay .momo-welcome-article {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--me-rule) var(--me-paper);
+}
+.update-welcome-overlay .momo-welcome-cover {
+  position: relative;
+  padding: 21px 22px 23px;
+  border-bottom: 1px solid var(--me-rule);
+}
+.update-welcome-overlay .momo-welcome-eyebrow {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--me-secondary);
+  margin: 0 0 15px;
+  letter-spacing: .07em;
+}
+.update-welcome-overlay .momo-welcome-eyebrow span { margin-inline: 5px; }
+.update-welcome-overlay h2 {
+  margin: 0;
+  color: var(--me-ink);
+  font: 750 clamp(32px, 7.5vw, 43px)/1.13 var(--me-serif);
+  letter-spacing: -.025em;
+}
+.update-welcome-overlay .momo-welcome-lead { margin: 15px 0 0; color: var(--me-secondary); font-size: 15px; }
+.update-welcome-overlay .momo-welcome-asterisk {
+  position: absolute;
+  inset: auto 21px 27px auto;
+  font-size: 34px;
+  line-height: 1;
+}
+.update-welcome-overlay .momo-welcome-text { padding: 0 22px 7px; }
+.update-welcome-overlay .momo-welcome-chapter { padding: 20px 0; }
+.update-welcome-overlay .momo-welcome-chapter + .momo-welcome-chapter { border-top: 1px solid var(--me-rule); }
+.update-welcome-overlay .momo-welcome-chapter header { display: flex; gap: 11px; align-items: baseline; }
+.update-welcome-overlay .momo-welcome-chapter header > span {
+  color: var(--me-secondary);
+  font: 600 13px/1 ui-monospace, SFMono-Regular, Consolas, monospace;
+  letter-spacing: .04em;
+}
+.update-welcome-overlay h3 { margin: 0; font: 750 23px/1.35 var(--me-serif); letter-spacing: -.01em; color: var(--me-ink); }
+.update-welcome-overlay .momo-welcome-chapter p { margin: 9px 0; }
+.update-welcome-overlay .momo-welcome-bullets { list-style: none; margin: 14px 0 0; padding: 0; }
+.update-welcome-overlay .momo-welcome-bullets li { position: relative; padding-inline-start: 16px; margin-block: 9px; }
+.update-welcome-overlay .momo-welcome-bullets li::before { content: ""; position:absolute; inset: .7em auto auto 0; width: 5px; height: 5px; transform: rotate(45deg); background: var(--me-ink); }
+.update-welcome-overlay strong, .update-welcome-overlay dt { font-weight: 700; }
+.update-welcome-overlay blockquote {
+  margin: 12px 0;
+  padding: 6px 10px;
+  border-inline-start: 2px solid var(--me-ink);
+  font: 700 18px/1.55 var(--me-serif);
+}
+.update-welcome-overlay .momo-welcome-chapter .momo-welcome-route {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 0;
+  background: var(--me-quiet);
+  font-size: 13px;
+}
+.update-welcome-overlay .momo-welcome-index { margin: 12px 0 0; }
+.update-welcome-overlay .momo-welcome-index > div { padding: 8px 0; border-bottom: 1px solid var(--me-rule); }
+.update-welcome-overlay .momo-welcome-index dd { margin: 0; color: var(--me-secondary); font-size: 14px; }
+.update-welcome-overlay .momo-welcome-chapter .momo-welcome-credit { margin: 12px 0 0; color: var(--me-secondary); font-size: 12px; }
+.update-welcome-overlay .momo-welcome-footer { flex: 0 0 auto; padding: 10px 14px 13px; border-top: 1px solid var(--me-rule); }
+.update-welcome-overlay .momo-welcome-footer button {
+  width: 100%;
+  min-height: 45px;
+  border: 0;
+  border-radius: 9px;
+  font: 650 15px/1.3 system-ui, sans-serif;
+  color: var(--me-action-ink);
+  background: var(--me-action);
+  font-variant-numeric: tabular-nums;
+}
+.update-welcome-overlay .momo-welcome-footer button:disabled { color: var(--me-secondary); background: var(--me-quiet); }
+.update-welcome-overlay .momo-welcome-footer p { margin: 0 0 6px; font-size: 13px; color: var(--me-ink); }
+.update-welcome-overlay .momo-welcome-credit a { color: inherit; text-decoration: underline; }
+@media (max-width: 360px) {
+  .update-welcome-overlay .momo-welcome-cover, .update-welcome-overlay .momo-welcome-text { padding-inline: 17px; }
+}
