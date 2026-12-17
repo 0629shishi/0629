@@ -3,22 +3,35 @@
 import type { CustomAppPermission, CustomAppPromptProfile, InstalledCustomApp } from "./custom-app-types";
 import {
   appendCustomAppTimelineEntry,
+  clearCustomAppData,
   deleteCustomAppTimelineEntries,
-  loadInstalledCustomApps,
   readCustomAppCollection,
   writeCustomAppCollection,
 } from "./custom-app-storage";
+import { loadAllCustomApps } from "./builtin-apps/registry";
 import { buildCustomAppChatTags } from "./custom-app-tags";
-import { loadChatScope, sessionMatchesChatScope } from "./chat-scope-storage";
 import { hydrateKvDb } from "./kv-db";
-import { createCharacter, loadCharacters, saveCharacters } from "./character-storage";
-import {
-  createCharacterWorldGroup,
-  getCharacterWorldGroupId,
-  loadCharacterWorldGroups,
-  moveCharacterToWorld,
-  updateCharacterWorldDescription,
-} from "./character-world-storage";
+import { sendShellNotification } from "./shell-notify";
+import { captureScreenshot } from "./screenshot/bridge";
+import { requestCheckIn } from "./screenshot/checkin";
+import { storeMediaBase64 } from "./media-cache-storage";
+import { requestBackgroundChatReply } from "./follow-up-service";
+import { setAlarm as shellSetAlarm, setBrightness as shellSetBrightness, setDnd as shellSetDnd,
+  listInstalledApps, foregroundApp as shellForegroundApp, foregroundPackagesSince as shellForegroundPackagesSince,
+  focusLockStart as shellFocusLockStart, focusLockUpdate as shellFocusLockUpdate, focusLockStop as shellFocusLockStop, focusLockStatus as shellFocusLockStatus,
+  focusLockSchedule as shellFocusLockSchedule, focusLockScheduleCancel as shellFocusLockScheduleCancel,
+  focusWidgetUpdate as shellFocusWidgetUpdate, focusWidgetPin as shellFocusWidgetPin,
+  focusOverlayUpdate as shellFocusOverlayUpdate, focusOverlayStop as shellFocusOverlayStop,
+  focusOverlayConsumeEvents as shellFocusOverlayConsumeEvents,
+  consumeScheduledFocus as shellConsumeScheduledFocus,
+  appLockStart as shellAppLockStart, appLockStop as shellAppLockStop, appLockStatus as shellAppLockStatus,
+  focusLockTaLine as shellFocusLockTaLine, isDeviceAdminActive as shellIsDeviceAdminActive,
+  requestDeviceAdmin as shellRequestDeviceAdmin,
+  focusLockPendingApply as shellFocusLockPendingApply,
+  scheduleFocusPassCheckIn as shellScheduleFocusPassCheckIn, cancelFocusPassCheckIn as shellCancelFocusPassCheckIn,
+  canDrawOverlay as shellCanDrawOverlay, requestOverlayPermission as shellRequestOverlayPermission } from "./device-action/bridge";
+import { loadCharacters } from "./character-storage";
+import { getTrustOverview } from "./trust-score";
 import {
   addChatContact,
   createOrGetSession,
@@ -48,7 +61,7 @@ import {
 } from "./calendar-storage";
 import type { CalendarOwnerType, CalendarScheduleItem } from "./calendar-types";
 import { formatIsoDate, getWeekStartIso, normalizeTime } from "./calendar-utils";
-import { simpleLLMCallPreferStream } from "./simple-llm-stream";
+import { simpleLLMCall } from "./api-helpers";
 import { generateEmbedding } from "./memory-embedding";
 import { loadMemoryConfig, loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
@@ -57,10 +70,8 @@ import type { MemoryEntry } from "./memory-types";
 import { prepareShortTermContext } from "./short-term-assembler";
 import {
   createWorldBook,
-  createRegexGroup,
   loadApiConfigs,
   loadBindingConfig,
-  loadRegexes,
   loadUserIdentities,
   loadVoiceConfigs,
   loadWorldBooks,
@@ -69,11 +80,9 @@ import {
   resolveUserIdentity,
   ensureSettingsStorageHydrated,
   saveVoiceConfigs,
-  saveBindingConfig,
-  saveRegexes,
   saveWorldBooks,
 } from "./settings-storage";
-import type { ApiConfig, BindingSlot, RegexConfig, RegexRule, VoiceApiConfig, WorldBookConfig, WorldBookEntry } from "./settings-types";
+import type { ApiConfig, VoiceApiConfig, WorldBookConfig, WorldBookEntry } from "./settings-types";
 import { createSTTSession } from "./stt-service";
 import { generateImageFromConfiguredApi } from "./image-generation-service";
 import { getThemeAssetDataUrl, saveThemeAssetFromBlob } from "./theme-storage";
@@ -103,6 +112,20 @@ const CUSTOM_APP_WORLD_ACTIVATIONS_KEY = "ai_phone_custom_app_world_activations_
 const CUSTOM_APP_SUGGESTIONS_KEY = "ai_phone_custom_app_suggestions_v1";
 
 export const CUSTOM_APP_HOST_STATE_UPDATED_EVENT = "ai-phone-custom-app-host-state-updated";
+/** 自定义 APP 正在后台等待的生图任务数变化。桌面据此暂缓卸载 iframe。 */
+export const CUSTOM_APP_IMAGE_JOB_EVENT = "ai-phone-custom-app-image-job";
+const _customAppImageJobs = new Map<string, number>();
+export function getCustomAppActiveImageJobs(appId: string): number {
+  return _customAppImageJobs.get(appId) ?? 0;
+}
+function updateCustomAppImageJob(appId: string, delta: number): void {
+  const next = Math.max(0, (_customAppImageJobs.get(appId) ?? 0) + delta);
+  if (next > 0) _customAppImageJobs.set(appId, next);
+  else _customAppImageJobs.delete(appId);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(CUSTOM_APP_IMAGE_JOB_EVENT, { detail: { appId, count: next } }));
+  }
+}
 
 registerKvMigration(CUSTOM_APP_NOTIFICATIONS_KEY);
 registerKvMigration(CUSTOM_APP_BADGES_KEY);
@@ -171,6 +194,7 @@ const HOST_ACTION_PERMISSIONS: Record<string, CustomAppPermission[]> = {
   "notifications.badge": ["notifications.write"],
   "db.update": ["app.data.write"],
   "app.data.update": ["app.data.write"],
+  "app.clearData": ["app.data.write"],
   "chat.card": ["chat.sendCard"],
   "chat.history": ["chat.write", "chat.sendMessage"],
   "chat.message": ["chat.write", "chat.sendMessage"],
@@ -189,6 +213,39 @@ const HOST_ACTION_PERMISSIONS: Record<string, CustomAppPermission[]> = {
   "world.write": ["world.write"],
   "world.activate": ["world.activate"],
   "bridge.send": ["bridge.send"],
+  "shell.notify": ["notifications.write"],
+  "device.alarm.set": ["device.alarm.set"],
+  "device.dnd.set": ["device.assist"],
+  "device.brightness.set": ["device.assist"],
+  "device.apps.list": ["device.assist"],
+  "device.foreground.get": ["device.assist"],
+  "device.foreground.trace": ["device.assist"],
+  "device.lock.start": ["device.assist"],
+  "device.lock.update": ["device.assist"],
+  "device.lock.stop": ["device.assist"],
+  "device.lock.status": ["device.assist"],
+  "device.lock.schedule": ["device.assist"],
+  "device.lock.scheduleCancel": ["device.assist"],
+  "device.scheduledFocus.consume": ["device.assist"],
+  "device.appLock.start": ["device.assist"],
+  "device.appLock.stop": ["device.assist"],
+  "device.appLock.status": ["device.assist"],
+  "device.appLock.trust": ["device.assist"],
+  "device.focusWidget.update": ["device.assist"],
+  "device.focusOverlay.update": ["device.assist"],
+  "device.focusOverlay.stop": ["device.assist"],
+  "device.focusOverlay.events": ["device.assist"],
+  "device.focusWidget.pin": ["device.assist"],
+  "device.lock.taLine": ["device.assist"],
+  "device.admin.status": ["device.assist"],
+  "device.admin.request": ["device.assist"],
+  "device.checkin.request": ["device.assist"],
+  "device.checkin.schedule": ["device.assist"],
+  "device.checkin.cancel": ["device.assist"],
+  "device.overlay.status": ["device.assist"],
+  "device.overlay.request": ["device.assist"],
+  "device.lock.pendingApply": ["device.assist"],
+  "device.screenshot": ["device.screenshot"],
 };
 
 function emitHostStateUpdated(): void {
@@ -199,20 +256,6 @@ function emitHostStateUpdated(): void {
 
 function cleanText(value: unknown, maxLength: number): string {
   return String(value ?? "").replace(/\u0000/g, "").trim().slice(0, maxLength);
-}
-
-function cleanAvatar(value: unknown): string | null {
-  const text = cleanText(value, 8_000_000);
-  if (!text) return null;
-  return text.startsWith("data:") || text.startsWith("https://") || text.startsWith("http://") ? text : null;
-}
-
-function cleanStringList(value: unknown, maxItems = 100, maxLength = 160): string[] {
-  if (!Array.isArray(value)) return [];
-  return Array.from(new Set(value
-    .slice(0, maxItems)
-    .map(item => cleanText(item, maxLength))
-    .filter(Boolean)));
 }
 
 function cleanUnboundedText(value: unknown): string {
@@ -355,6 +398,14 @@ function serializeVoiceConfig(config: VoiceApiConfig): Record<string, unknown> {
     sttModel: config.sttModel,
     defaultVoice: config.defaultVoice,
     languageBoost: config.languageBoost,
+    speechSpeed: config.speechSpeed,
+    speechPitch: config.speechPitch,
+    stability: config.stability,
+    similarityBoost: config.similarityBoost,
+    style: config.style,
+    speakerBoost: config.speakerBoost,
+    outputFormat: config.outputFormat,
+    instructions: config.instructions,
     enableTTS: config.enableTTS,
     enableSTT: config.enableSTT,
     customVoices: (config.customVoices ?? []).map(voice => ({
@@ -494,8 +545,13 @@ function serializeChatMessage(message: ChatMessage): Record<string, unknown> {
     createdAt: message.createdAt,
     status: message.status,
     senderName: message.senderName,
+    senderCharacterId: message.senderCharacterId,
+    stateValues: Array.isArray(message.stateValues)
+      ? message.stateValues.map(item => ({ name: String(item.name), value: Number(item.value) }))
+      : undefined,
     mediaType: message.mediaType,
     mediaData: asRecord(message.mediaData),
+    origin: message.origin,
     isRetracted: message.isRetracted === true,
   };
 }
@@ -1248,264 +1304,6 @@ export function writeCustomAppCalendar(record: Record<string, unknown>): Record<
   return { ok: true, plan: upsertCalendarScheduleItem(ownerType, ownerId, weekStart, item) };
 }
 
-export function writeCustomAppCharacter(app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
-  const operation = cleanText(record.operation ?? record.action, 40) || (record.id ? "update" : "create");
-  const characters = loadCharacters();
-  const id = cleanText(record.id ?? record.characterId, 160);
-  const existing = id ? characters.find(character => character.id === id) : undefined;
-  if (operation === "update" && !existing) throw new Error("characters.update 未找到角色。");
-  const name = cleanText(record.name, 120) || existing?.name || `${app.name} 角色`;
-  if (!name) throw new Error("characters.create 需要 name。");
-  if (!existing) {
-    const character = createCharacter({
-      name,
-      avatar: cleanAvatar(record.avatar),
-      persona: cleanText(record.persona ?? record.description, 200_000),
-      personality: cleanText(record.personality, 100_000) || undefined,
-      briefPersona: cleanText(record.briefPersona, 20_000) || undefined,
-      tags: cleanStringList(record.tags, 100, 80),
-      timeZone: cleanText(record.timeZone, 120) || undefined,
-      wechatID: cleanText(record.wechatID, 80) || undefined,
-    });
-    saveCharacters([character, ...characters]);
-    return { ok: true, created: true, character };
-  }
-  const has = (key: string) => Object.prototype.hasOwnProperty.call(record, key);
-  const next = {
-    ...existing,
-    name,
-    persona: has("persona") || has("description")
-      ? cleanText(record.persona ?? record.description, 200_000)
-      : existing.persona,
-    avatar: has("avatar") ? cleanAvatar(record.avatar) : existing.avatar,
-    personality: has("personality") ? cleanText(record.personality, 100_000) || undefined : existing.personality,
-    briefPersona: has("briefPersona") ? cleanText(record.briefPersona, 20_000) || undefined : existing.briefPersona,
-    tags: has("tags") ? cleanStringList(record.tags, 100, 80) : existing.tags,
-    timeZone: has("timeZone") ? cleanText(record.timeZone, 120) || undefined : existing.timeZone,
-    wechatID: has("wechatID") ? cleanText(record.wechatID, 80) || existing.wechatID : existing.wechatID,
-    updatedAt: new Date().toISOString(),
-  };
-  saveCharacters(characters.map(character => character.id === existing.id ? next : character));
-  return { ok: true, created: false, character: next };
-}
-
-export function readCustomAppUserIdentities(): Record<string, unknown> {
-  return {
-    identities: loadUserIdentities().map(identity => ({
-      id: identity.id,
-      name: identity.name,
-      avatarUrl: identity.avatarUrl,
-      bio: identity.bio,
-      gender: identity.gender,
-      age: identity.age,
-      occupation: identity.occupation,
-      customSettings: identity.customSettings,
-    })),
-  };
-}
-
-export function readCustomAppCharacterWorlds(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  if (characterId && !loadCharacters().some(character => character.id === characterId)) {
-    throw new Error("characters.listWorlds 需要有效的 characterId。");
-  }
-  const currentWorldId = characterId ? getCharacterWorldGroupId(characterId) : null;
-  return {
-    currentWorldId,
-    worlds: loadCharacterWorldGroups().map(world => ({
-      id: world.id,
-      name: world.name,
-      description: world.description,
-      memberCount: world.memberIds.length,
-      selected: world.id === currentWorldId,
-    })),
-  };
-}
-
-export function createCustomAppCharacterWorld(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  if (characterId && !loadCharacters().some(character => character.id === characterId)) {
-    throw new Error("characters.createWorld 需要有效的 characterId。");
-  }
-  const group = createCharacterWorldGroup(cleanText(record.name, 120) || "新的世界");
-  const description = cleanText(record.description, 20_000);
-  if (description) updateCharacterWorldDescription(group.id, description);
-  if (characterId) moveCharacterToWorld(characterId, group.id);
-  const world = loadCharacterWorldGroups().find(item => item.id === group.id) || group;
-  return { ok: true, world, currentWorldId: characterId ? world.id : null };
-}
-
-export function writeCustomAppCharacterWorld(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  const worldId = cleanText(record.worldId, 160);
-  if (!loadCharacters().some(character => character.id === characterId)) {
-    throw new Error("characters.assignWorld 需要有效的 characterId。");
-  }
-  if (!loadCharacterWorldGroups().some(world => world.id === worldId)) {
-    throw new Error("characters.assignWorld 需要有效的 worldId。");
-  }
-  moveCharacterToWorld(characterId, worldId);
-  return { ok: true, characterId, worldId };
-}
-
-function normalizeCustomAppRegexRule(raw: unknown, index: number): RegexRule {
-  const record = asRecord(raw);
-  const placement = Array.isArray(record.placement)
-    ? record.placement.map(Number).filter(value => [1, 2, 3, 5, 6].includes(value))
-    : [2];
-  return {
-    id: cleanText(record.id, 120) || `regex_rule_${Date.now()}_${index}`,
-    scriptName: cleanText(record.scriptName ?? record.name, 160) || `规则 ${index + 1}`,
-    findRegex: cleanText(record.findRegex ?? record.pattern, 100_000),
-    replaceString: cleanText(record.replaceString ?? record.replacement, 200_000),
-    tags: cleanStringList(record.tags, 30, 80),
-    trimStrings: cleanStringList(record.trimStrings, 100, 500),
-    disabled: record.disabled === true,
-    placement: placement.length ? placement : [2],
-    markdownOnly: record.markdownOnly === true,
-    promptOnly: record.promptOnly === true,
-    runOnEdit: record.runOnEdit === true,
-    historyOnly: record.historyOnly === true,
-    substituteRegex: Number.isFinite(Number(record.substituteRegex)) ? Number(record.substituteRegex) : 0,
-    minDepth: Number.isFinite(Number(record.minDepth)) ? Number(record.minDepth) : undefined,
-    maxDepth: Number.isFinite(Number(record.maxDepth)) ? Number(record.maxDepth) : undefined,
-  };
-}
-
-export function readCustomAppRegex(record: Record<string, unknown>): Record<string, unknown> {
-  const regexes = loadRegexes();
-  const id = cleanText(record.id ?? record.regexId, 160);
-  if (id) return { regex: regexes.find(item => item.id === id || item.name === id) ?? null };
-  const query = cleanText(record.query, 120).toLowerCase();
-  return {
-    regexes: (query
-      ? regexes.filter(item => item.name.toLowerCase().includes(query) || (item.description ?? "").toLowerCase().includes(query))
-      : regexes),
-  };
-}
-
-export function writeCustomAppRegex(app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
-  const operation = cleanText(record.operation ?? record.action, 40) || "upsert";
-  const regexes = loadRegexes();
-  const id = cleanText(record.id ?? record.regexId, 160);
-  const existing = id ? regexes.find(item => item.id === id || item.name === id) : undefined;
-  if (operation === "delete") {
-    if (!id) throw new Error("regex.delete 需要 id。");
-    const next = regexes.filter(item => item.id !== id);
-    saveRegexes(next);
-    return { ok: true, deleted: next.length !== regexes.length };
-  }
-  const group: RegexConfig = existing ? { ...existing } : createRegexGroup(cleanText(record.name, 120) || `${app.name} 正则`);
-  group.name = cleanText(record.name, 120) || group.name;
-  group.description = cleanText(record.description, 2000) || group.description;
-  if (Array.isArray(record.rules)) {
-    group.rules = record.rules.slice(0, 300).map(normalizeCustomAppRegexRule);
-  } else if (record.rule && typeof record.rule === "object") {
-    const rule = normalizeCustomAppRegexRule(record.rule, group.rules.length);
-    group.rules = [...group.rules.filter(item => item.id !== rule.id), rule];
-  }
-  group.updatedAt = Date.now();
-  const next = existing ? regexes.map(item => item.id === existing.id ? group : item) : [group, ...regexes];
-  saveRegexes(next);
-  return { ok: true, regex: group };
-}
-
-export function readCustomAppStoryBinding(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  if (!loadCharacters().some(character => character.id === characterId)) throw new Error("story.bindings.get 需要有效的 characterId。");
-  const config = loadBindingConfig();
-  const characterBinding = config.characterBindings.find(item => item.characterId === characterId);
-  return {
-    characterId,
-    binding: characterBinding?.appOverrides?.story ?? {},
-    resolved: resolveBinding(config, characterId, "story"),
-  };
-}
-
-export function writeCustomAppStoryBinding(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  if (!loadCharacters().some(character => character.id === characterId)) throw new Error("story.bindings.update 需要有效的 characterId。");
-  const config = loadBindingConfig();
-  const books = new Set(loadWorldBooks().map(item => item.id));
-  const regexes = new Set(loadRegexes().map(item => item.id));
-  const current = config.characterBindings.find(item => item.characterId === characterId) || {
-    characterId,
-    defaults: {},
-    appOverrides: {},
-  };
-  const story = { ...(current.appOverrides.story ?? {}) } as BindingSlot;
-  if (Object.prototype.hasOwnProperty.call(record, "worldBookIds")) {
-    story.worldBookIds = cleanStringList(record.worldBookIds, 100, 160).filter(id => books.has(id));
-  }
-  if (Object.prototype.hasOwnProperty.call(record, "regexIds")) {
-    story.regexIds = cleanStringList(record.regexIds, 100, 160).filter(id => regexes.has(id));
-  }
-  if (Object.prototype.hasOwnProperty.call(record, "userIdentityId")) {
-    const userIdentityId = cleanText(record.userIdentityId, 160);
-    story.userIdentityId = loadUserIdentities().some(identity => identity.id === userIdentityId)
-      ? userIdentityId
-      : undefined;
-  }
-  const nextBinding = { ...current, appOverrides: { ...current.appOverrides, story } };
-  const characterBindings = config.characterBindings.some(item => item.characterId === characterId)
-    ? config.characterBindings.map(item => item.characterId === characterId ? nextBinding : item)
-    : [...config.characterBindings, nextBinding];
-  saveBindingConfig({ ...config, characterBindings });
-  return { ok: true, characterId, binding: story };
-}
-
-/**
- * 角色级默认绑定：对聊天、剧情及其他内容 APP 生效，不属于某一条剧情分线。
- * story.bindings.* 保留为旧接口；角色库等管理工具应使用 characters.bindings.*。
- */
-export function readCustomAppCharacterBinding(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  if (!loadCharacters().some(character => character.id === characterId)) {
-    throw new Error("characters.getBindings 需要有效的 characterId。");
-  }
-  const config = loadBindingConfig();
-  const characterBinding = config.characterBindings.find(item => item.characterId === characterId);
-  return {
-    characterId,
-    binding: characterBinding?.defaults ?? {},
-    resolved: resolveBinding(config, characterId),
-  };
-}
-
-export function writeCustomAppCharacterBinding(record: Record<string, unknown>): Record<string, unknown> {
-  const characterId = cleanText(record.characterId, 160);
-  if (!loadCharacters().some(character => character.id === characterId)) {
-    throw new Error("characters.updateBindings 需要有效的 characterId。");
-  }
-  const config = loadBindingConfig();
-  const books = new Set(loadWorldBooks().map(item => item.id));
-  const regexes = new Set(loadRegexes().map(item => item.id));
-  const identities = new Set(loadUserIdentities().map(item => item.id));
-  const current = config.characterBindings.find(item => item.characterId === characterId) || {
-    characterId,
-    defaults: {},
-    appOverrides: {},
-  };
-  const defaults = { ...current.defaults } as BindingSlot;
-  if (Object.prototype.hasOwnProperty.call(record, "worldBookIds")) {
-    defaults.worldBookIds = cleanStringList(record.worldBookIds, 100, 160).filter(id => books.has(id));
-  }
-  if (Object.prototype.hasOwnProperty.call(record, "regexIds")) {
-    defaults.regexIds = cleanStringList(record.regexIds, 100, 160).filter(id => regexes.has(id));
-  }
-  if (Object.prototype.hasOwnProperty.call(record, "userIdentityId")) {
-    const userIdentityId = cleanText(record.userIdentityId, 160);
-    if (userIdentityId && identities.has(userIdentityId)) defaults.userIdentityId = userIdentityId;
-    else delete defaults.userIdentityId;
-  }
-  const nextBinding = { ...current, defaults };
-  const characterBindings = config.characterBindings.some(item => item.characterId === characterId)
-    ? config.characterBindings.map(item => item.characterId === characterId ? nextBinding : item)
-    : [...config.characterBindings, nextBinding];
-  saveBindingConfig({ ...config, characterBindings });
-  return { ok: true, characterId, binding: defaults, resolved: resolveBinding({ ...config, characterBindings }, characterId) };
-}
-
 export function readCustomAppWorld(record: Record<string, unknown>): Record<string, unknown> {
   const books = loadWorldBooks();
   const id = cleanText(record.id ?? record.worldBookId, 160);
@@ -1610,9 +1408,8 @@ export async function runCustomAppAiChat(app: InstalledCustomApp, record: Record
       { role: "user", content: String(record.prompt ?? record.input ?? record.content ?? "").trim() || "请继续。" },
     ].filter(Boolean) as { role: string; content: string }[];
   const timeoutMs = optionalCustomAppTimeoutMs(record.timeoutMs);
-  // 优先流式：长生成在 iOS Safari 上非流式约 60 秒无数据就会断开（见 simple-llm-stream.ts）
   const result = await withOptionalCustomAppTimeout(timeoutMs, "ai.chat", signal => (
-    simpleLLMCallPreferStream(config, messages, {
+    simpleLLMCall(config, messages, {
       temperature: typeof record.temperature === "number" ? record.temperature : undefined,
       max_tokens: typeof record.maxTokens === "number" ? record.maxTokens : typeof record.max_tokens === "number" ? record.max_tokens : undefined,
       signal,
@@ -1657,24 +1454,30 @@ export async function generateCustomAppImage(app: InstalledCustomApp, record: Re
   const characterId = cleanText(record.characterId, 160) || undefined;
   const useReferenceImage = record.useReferenceImage === true;
   const timeoutMs = optionalCustomAppTimeoutMs(record.timeoutMs);
-  const result = await withOptionalCustomAppTimeout(timeoutMs, "ai.generateImage", signal => (
-    generateImageFromConfiguredApi({
-      description,
-      characterId,
-      appId: `custom_app:${app.id}`,
-      useReferenceImage,
-      signal,
-    })
-  ));
-  if (!result) throw new Error("生图功能未配置或未启用，请先在小手机设置里配置生图 API。");
-  return {
-    ok: true,
-    dataUrl: result.dataUrl,
-    mimeType: result.mimeType,
-    prompt: result.prompt,
-    revisedPrompt: result.revisedPrompt,
-    usedReferenceImage: result.usedReferenceImage,
-  };
+  updateCustomAppImageJob(app.id, 1);
+  try {
+    const result = await withOptionalCustomAppTimeout(timeoutMs, "ai.generateImage", signal => (
+      generateImageFromConfiguredApi({
+        description,
+        characterId,
+        appId: `custom_app:${app.id}`,
+        useReferenceImage,
+        signal,
+      })
+    ));
+    if (!result) throw new Error("生图功能未配置或未启用，请先在小手机设置里配置生图 API。");
+    return {
+      ok: true,
+      dataUrl: result.dataUrl,
+      mimeType: result.mimeType,
+      prompt: result.prompt,
+      revisedPrompt: result.revisedPrompt,
+      usedReferenceImage: result.usedReferenceImage,
+    };
+  } finally {
+    // 结果先交回 iframe；给它几秒把图片写进自己的数据库，再允许桌面卸载后台 APP。
+    window.setTimeout(() => updateCustomAppImageJob(app.id, -1), 5000);
+  }
 }
 
 export function readCustomAppCharacterState(record: Record<string, unknown>): Record<string, unknown> {
@@ -1839,6 +1642,54 @@ export async function fetchCustomAppNetwork(app: InstalledCustomApp, record: Rec
 export function loadCustomAppTasks(appId?: string): CustomAppScheduledTask[] {
   const items = loadJsonArray<CustomAppScheduledTask>(CUSTOM_APP_TASKS_KEY);
   return appId ? items.filter(item => item.appId === appId) : items;
+}
+
+function removeAppFromJsonArrayKey(key: string, appId: string): number {
+  try {
+    const items = JSON.parse(kvGet(key) || "[]") as unknown;
+    if (!Array.isArray(items)) return 0;
+    const next = items.filter(item => asRecord(item).appId !== appId);
+    if (next.length === items.length) return 0;
+    kvSet(key, JSON.stringify(next));
+    return items.length - next.length;
+  } catch {
+    return 0;
+  }
+}
+
+/** 卸载/清空 APP 时一起清掉宿主侧残留：通知、红点、定时任务、世界激活、建议。 */
+export function removeCustomAppHostResidue(appId: string): { removed: number } {
+  const id = cleanId(appId);
+  let removed = 0;
+  const notifications = loadCustomAppNotifications();
+  const nextNotifications = notifications.filter(item => item.appId !== id);
+  if (nextNotifications.length !== notifications.length) {
+    removed += notifications.length - nextNotifications.length;
+    saveNotifications(nextNotifications);
+  }
+  const tasks = loadCustomAppTasks();
+  const nextTasks = tasks.filter(item => item.appId !== id);
+  if (nextTasks.length !== tasks.length) {
+    removed += tasks.length - nextTasks.length;
+    saveTasks(nextTasks);
+  }
+  const badges = loadBadgeMap();
+  if (badges[id]) {
+    delete badges[id];
+    saveBadgeMap(badges);
+    removed += 1;
+  }
+  removed += removeAppFromJsonArrayKey(CUSTOM_APP_WORLD_ACTIVATIONS_KEY, id);
+  removed += removeAppFromJsonArrayKey(CUSTOM_APP_SUGGESTIONS_KEY, id);
+  emitHostStateUpdated();
+  return { removed };
+}
+
+/** 清空单个 APP 的私有数据（保留安装记录）：数据集合、时间线、独占媒体和宿主残留。 */
+export function runCustomAppHostClearData(app: InstalledCustomApp): Record<string, unknown> {
+  const data = clearCustomAppData(app.id);
+  const residue = removeCustomAppHostResidue(app.id);
+  return { ok: true, removedMedia: data.removedMedia, removedResidue: residue.removed };
 }
 
 function normalizeHostActions(value: unknown, fieldName: string, required: true): CustomAppHostAction | CustomAppHostAction[];
@@ -2112,17 +1963,8 @@ function findReadableSession(record: Record<string, unknown>): ChatSession | nul
   const sessionId = cleanText(record.sessionId, 160);
   const characterId = cleanText(record.characterId, 160);
   const sessions = loadChatSessions();
-  const scope = loadChatScope();
-  if (sessionId) {
-    return sessions.find(session => session.id === sessionId && sessionMatchesChatScope(session, scope)) ?? null;
-  }
-  if (characterId) {
-    return sessions.find(session => (
-      session.contactId === characterId
-      && !session.isGroup
-      && sessionMatchesChatScope(session, scope)
-    )) ?? null;
-  }
+  if (sessionId) return sessions.find(session => session.id === sessionId) ?? null;
+  if (characterId) return sessions.find(session => session.contactId === characterId && !session.isGroup) ?? null;
   return null;
 }
 
@@ -2481,6 +2323,13 @@ export async function addCustomAppMemory(app: InstalledCustomApp, record: Record
   const characterId = cleanText(record.characterId, 160);
   const content = cleanText(record.content, 3000);
   if (!characterId || !content) throw new Error("memory.add 需要 characterId 和 content。");
+  // 心意手作把点评/制作流水写成长期记忆会污染角色关系记忆；它在自己的
+  // mem() 里已经写了短期时间线，这里直接忽略旧版市场包/缓存 HTML 的写入。
+  if (app.id === "heartcraft.doris"
+    || app.id.startsWith("app_heartcraft.doris_")
+    || app.name === "心意手作工坊") {
+    return true;
+  }
   const now = new Date().toISOString();
   const importance = Math.max(0, Math.min(1, Number(record.importance ?? 0.6) || 0.6));
   await saveMemoryEntry({
@@ -2631,6 +2480,347 @@ export async function readCustomAppBridgeState(record: Record<string, unknown>):
   return readAllBridgeStateSnapshots(config, limit);
 }
 
+/**
+ * 借壳的设备动作设一个系统闹钟（ACTION_SET_ALARM，会打开系统时钟 App 让用户确认一次）。
+ * 这是当前唯一「小手机页面被冻结/杀掉也能响」的预约提醒通道；网页/无壳环境返回 ok:false 由调用方降级。
+ */
+export function runCustomAppDeviceAlarmSet(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const hour = Number(record.hour);
+  const minute = Number(record.minute);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    throw new Error("device.alarm.set 需要 hour(0-23) 与 minute(0-59)。");
+  }
+  const message = cleanText(record.message, 60) || "专注开始";
+  const result = shellSetAlarm(hour, minute, message);
+  return result.ok
+    ? { ok: true }
+    : { ok: false, reason: result.reason || "当前环境无法设置系统闹钟", needPermission: result.needPermission };
+}
+
+/**
+ * 落一条真正的系统通知（APK 通知栏/锁屏可见）。与 notifications.create 的分工：
+ * 后者只进小手机应用内通知中心，页面冻结时用户根本看不到；本动作经壳原生渠道发出，
+ * 是「预约到点/催促」这类强提醒的可靠路径。网页/无壳环境静默 no-op（ok:false）。
+ */
+export function runCustomAppShellNotify(record: Record<string, unknown>): Record<string, unknown> {
+  const title = cleanText(record.title, 80) || "小手机";
+  const body = cleanText(record.body ?? record.message, 300);
+  const sessionId = cleanText(record.sessionId, 120) || undefined;
+  const avatar = typeof record.avatarUrl === "string" ? record.avatarUrl : undefined;
+  const sent = sendShellNotification(title, body, avatar, sessionId);
+  return { ok: sent, channel: "shell" };
+}
+
+/** L1 提醒锁：切勿扰（壳 ACTION setDnd）。网页/无壳返回 ok:false 由调用方降级。 */
+export function runCustomAppDeviceDnd(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellSetDnd(record.on !== false, Number(record.until) || 0);
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "当前环境不支持勿扰切换", needPermission: result.needPermission };
+}
+
+/** L1 提醒锁：调屏幕亮度（0-255）。预留接口，锁机里程碑按需使用。 */
+export function runCustomAppDeviceBrightness(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const level = Math.max(0, Math.min(255, Math.round(Number(record.level) || 0)));
+  const result = shellSetBrightness(level);
+  return result.ok ? { ok: true, level } : { ok: false, reason: result.reason || "当前环境不支持亮度调节", needPermission: result.needPermission };
+}
+
+/** L2 看守锁：已安装应用清单（白名单选择器）。 */
+export function runCustomAppDeviceAppsList(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = listInstalledApps();
+  return result.ok ? { ok: true, apps: result.apps } : { ok: false, apps: [], reason: result.reason || "当前环境不支持应用列表" };
+}
+
+/** 当前前台应用（专注白名单离开豁免）。 */
+export function runCustomAppDeviceForegroundApp(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = shellForegroundApp();
+  return result.ok
+    ? { ok: true, package: result.package, label: result.label }
+    : { ok: false, reason: result.reason || "当前环境不支持读取前台应用", needPermission: result.needPermission };
+}
+
+/** 长时段定时锁机：原生闹钟到点自行启动，Float 没开也能锁。 */
+export function runCustomAppDeviceLockSchedule(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellFocusLockSchedule({
+    id: cleanText(record.id, 120),
+    startAt: Number(record.startAt) || 0,
+    endAt: Number(record.endAt) || 0,
+    packages: typeof record.packages === "string" ? record.packages : JSON.stringify(record.packages || []),
+    taLine: cleanText(record.taLine, 400),
+    charName: cleanText(record.charName, 80),
+    dnd: record.dnd === true,
+    task: cleanText(record.task, 80),
+    charIds: typeof record.charIds === "string" ? record.charIds : JSON.stringify(record.charIds || []),
+    minutes: Math.max(1, Math.min(600, Number(record.minutes) || 25)),
+  });
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "定时锁机排程失败" };
+}
+
+export function runCustomAppDeviceLockScheduleCancel(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellFocusLockScheduleCancel(cleanText(record.id, 120));
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "取消定时锁机失败" };
+}
+
+export function runCustomAppAppLockStart(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellAppLockStart({
+    target: cleanText(record.target, 160),
+    label: cleanText(record.label, 80),
+    charId: cleanText(record.charId, 120),
+    charName: cleanText(record.charName, 80),
+    avatar: typeof record.avatar === "string" ? record.avatar : "",
+    style: record.style && typeof record.style === "object" ? record.style as Record<string, unknown> : {},
+    durationMinutes: Math.max(1, Math.min(360, Number(record.durationMinutes) || 30)),
+    sessionId: cleanText(record.sessionId, 120),
+  });
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "小手段启动失败" };
+}
+
+export function runCustomAppAppLockStop(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = shellAppLockStop();
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "小手段停止失败" };
+}
+
+export function runCustomAppAppLockStatus(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  return shellAppLockStatus() as unknown as Record<string, unknown>;
+}
+
+export function runCustomAppAppLockTrust(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  const charId = cleanText(record.characterId, 160);
+  if (!charId) return { ok: false, reason: "缺少角色" };
+  const trust = getTrustOverview(charId);
+  return { ok: true, ...trust };
+}
+
+export function runCustomAppScheduledFocusConsume(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = shellConsumeScheduledFocus();
+  return result.ok ? { ok: true, record: result.record } : { ok: false, reason: result.reason || "定时专注补录读取失败" };
+}
+
+/** 离开专注页面期间的应用轨迹（白名单豁免）。 */
+export function runCustomAppDeviceForegroundTrace(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  const startMs = Number(record.startMs) || (Date.now() - 15 * 60_000);
+  const result = shellForegroundPackagesSince(startMs);
+  return result.ok
+    ? { ok: true, packages: result.packages }
+    : { ok: false, packages: [], reason: result.reason || "当前环境不支持读取应用轨迹", needPermission: result.needPermission };
+}
+
+/** L2 看守锁：启动壳侧轮询封锁。 */
+export function runCustomAppDeviceLockStart(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  let packages: string[] = [];
+  try {
+    const raw = record.packages;
+    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (Array.isArray(arr)) packages = arr.map(item => cleanText(item, 160)).filter(Boolean);
+  } catch { }
+  const until = Number(record.until) || (Date.now() + 2 * 3600_000);
+  const result = shellFocusLockStart(packages, until);
+  return result.ok ? { ok: true, until } : { ok: false, reason: result.reason || "当前环境不支持看守锁" };
+}
+
+/** L2 看守锁：更新白名单/截止时间，不重置本轮倒计时。 */
+export function runCustomAppDeviceLockUpdate(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  let packages: string[] = [];
+  try {
+    const raw = record.packages;
+    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (Array.isArray(arr)) packages = arr.map(item => cleanText(item, 160)).filter(Boolean);
+  } catch { }
+  const until = Number(record.until) || (Date.now() + 2 * 3600_000);
+  const result = shellFocusLockUpdate(packages, until);
+  return result.ok ? { ok: true, until } : { ok: false, reason: result.reason || "当前环境不支持即时更新看守锁" };
+}
+
+/** L2 看守锁：停止。 */
+export function runCustomAppDeviceLockStop(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = shellFocusLockStop();
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "当前环境不支持看守锁" };
+}
+
+/** 截屏：直接返回当前屏幕的 data URL，供查岗自证等场景使用。 */
+export async function runCustomAppDeviceScreenshot(): Promise<Record<string, unknown>> {
+  const captured = await captureScreenshot();
+  if (!captured.ok) return { ok: false, reason: captured.reason };
+  return {
+    ok: true,
+    dataUrl: `data:image/png;base64,${captured.base64}`,
+    width: captured.width,
+    height: captured.height,
+    bytes: captured.bytes,
+  };
+}
+
+/** L2 看守锁：状态。 */
+export function runCustomAppDeviceLockStatus(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = shellFocusLockStatus();
+  return { ok: true, running: result.running, until: result.until, packages: result.packages };
+}
+
+/** 专注倒计时桌面组件：推会话状态。 */
+/** 专注悬浮胶囊：网页快照 → 原生悬浮层。 */
+export function runCustomAppFocusOverlayUpdate(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const payload = record.state && typeof record.state === "object" ? record.state as Record<string, unknown> : record;
+  const result = shellFocusOverlayUpdate(payload);
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "专注悬浮层更新失败" };
+}
+
+export function runCustomAppFocusOverlayStop(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  const result = shellFocusOverlayStop();
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "专注悬浮层关闭失败" };
+}
+
+export function runCustomAppFocusOverlayEvents(_app: InstalledCustomApp, record: Record<string, unknown> = {}): Record<string, unknown> {
+  void record;
+  return { ok: true, events: shellFocusOverlayConsumeEvents() };
+}
+
+export function runCustomAppFocusWidgetUpdate(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellFocusWidgetUpdate(cleanText(record.json, 4000) || "{}");
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "当前环境不支持专注组件" };
+}
+
+/** 专注倒计时桌面组件：拉起「添加到桌面」引导。 */
+export function runCustomAppFocusWidgetPin(_app: InstalledCustomApp, _record?: Record<string, unknown>): Record<string, unknown> {
+  if (_app.id && _record && Object.keys(_record).length > 0) { /* 占位：签名与调用点对齐 */ }
+  const result = shellFocusWidgetPin();
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "当前环境不支持添加组件" };
+}
+
+/** 看守锁覆盖页 TA 提醒线。 */
+export function runCustomAppDeviceLockTaLine(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellFocusLockTaLine(cleanText(record.taLine, 200), cleanText(record.charName, 60));
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "当前环境不支持" };
+}
+
+/** L3：设备管理员状态。 */
+export function runCustomAppDeviceAdminStatus(_app: InstalledCustomApp, _record?: Record<string, unknown>): Record<string, unknown> {
+  if (_app.id && _record && Object.keys(_record).length > 0) { /* 占位：签名与调用点对齐 */ }
+  return { ok: true, active: shellIsDeviceAdminActive() };
+}
+
+/** L3：引导激活设备管理员。 */
+export function runCustomAppDeviceAdminRequest(_app: InstalledCustomApp, _record?: Record<string, unknown>): Record<string, unknown> {
+  if (_app.id && _record && Object.keys(_record).length > 0) { /* 占位：签名与调用点对齐 */ }
+  const result = shellRequestDeviceAdmin();
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "无法跳转系统页" };
+}
+
+/** 查岗 v2：壳侧截当前屏（复用查岗授权链，结果经 checkIn 事件回推）。
+ *  自定义 APP 发起的查岗也要把图送进聊天室，否则用户同意给看后没人接。
+ *  返回的 base64 不回传给 APP，避免 APP 自己保存/上传屏幕内容。 */
+export async function runCustomAppDeviceCheckinRequest(_app: InstalledCustomApp, record: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const characterId = cleanText(record.characterId, 120);
+  if (!characterId) return { ok: false, reason: "查岗缺少 characterId" };
+  const name = cleanText(record.name, 80) || "TA";
+  const avatar = typeof record.avatar === "string" ? record.avatar : "";
+  let outcome: Awaited<ReturnType<typeof requestCheckIn>>;
+  try {
+    outcome = await requestCheckIn(characterId, name, avatar);
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "查岗请求失败" };
+  }
+  const sessionId = loadChatSessions()
+    .filter(session => !session.isGroup && session.contactId === characterId)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]?.id ?? "";
+  if (outcome.accepted && outcome.base64) {
+    try {
+      if (outcome.reply && sessionId) {
+        pushChatMessage({ sessionId, role: "user", content: outcome.reply, status: "sent" });
+      }
+      if (sessionId) {
+        pushChatMessage({
+          sessionId,
+          role: "system",
+          content: `[${name}想看看你现在在做什么，你把屏幕给它看了]`,
+          status: "sent",
+        });
+        const stored = await storeMediaBase64(outcome.base64, "image/png");
+        pushChatMessage({
+          sessionId,
+          role: "user",
+          content: "",
+          mediaType: "image",
+          mediaUrl: stored.ref,
+          mediaData: { label: "通行证查岗自证" },
+          status: "sent",
+        });
+        void requestBackgroundChatReply(sessionId, {
+          appId: "checkin",
+          appTags: ["checkin", "screenshot", "accepted"],
+        }).catch(() => undefined);
+      }
+      return { ok: true, accepted: true };
+    } catch {
+      return { ok: false, reason: "图片没能保存，这次没发出去" };
+    }
+  }
+  if (outcome.reply && sessionId) {
+    pushChatMessage({ sessionId, role: "user", content: outcome.reply, status: "sent" });
+  }
+  if (sessionId) {
+    const reason = "reason" in outcome ? outcome.reason : "unknown";
+    const declined = reason === "user_rejected";
+    const timedOut = reason === "timeout";
+    const note = declined
+      ? `[${name}想看看你现在在做什么，你没有给它看${outcome.reply ? "，但回了一句话" : ""}]`
+      : timedOut
+        ? `[${name}想看看你现在在做什么，你没有回应]`
+        : `[${name}想看看你现在的屏幕，但没能截到（${reason}）]`;
+    pushChatMessage({ sessionId, role: "system", content: note, status: "sent" });
+    const guidanceKind = declined ? "declined" : timedOut ? "timeout" : "failed";
+    void requestBackgroundChatReply(sessionId, {
+      appId: "checkin",
+      appTags: ["checkin", "screenshot", guidanceKind],
+    }).catch(() => undefined);
+  }
+  return { ok: true, accepted: false, reason: "reason" in outcome ? outcome.reason : "unknown" };
+}
+
+/** 原生定时查岗：排程（进程被杀也弹）。 */
+export function runCustomAppDeviceFocusPassCheckInSchedule(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellScheduleFocusPassCheckIn({
+    passId: cleanText(record.passId, 120),
+    app: cleanText(record.app, 120),
+    characterId: cleanText(record.characterId, 120),
+    name: cleanText(record.name, 80) || "TA",
+    avatar: typeof record.avatar === "string" ? record.avatar : "",
+    dueAt: Number(record.dueAt) || 0,
+  });
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "原生查岗闹钟排程失败" };
+}
+
+export function runCustomAppDeviceFocusPassCheckInCancel(_app: InstalledCustomApp, record: Record<string, unknown>): Record<string, unknown> {
+  const result = shellCancelFocusPassCheckIn(cleanText(record.passId, 120));
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason || "取消原生查岗闹钟失败" };
+}
+
+/** 拦截页留下的待处理申请（页面轮询取走 → 打开申请单）。 */
+export function runCustomAppDeviceLockPendingApply(app: InstalledCustomApp, record?: Record<string, unknown>): Record<string, unknown> {
+  void app; void record;
+  const pending = shellFocusLockPendingApply();
+  return pending ? { ok: true, pkg: pending.pkg, label: pending.label } : { ok: false };
+}
+
+/** 悬浮窗权限状态（L2/L3 覆盖页前置）。 */
+export function runCustomAppDeviceOverlayStatus(app: InstalledCustomApp, record?: Record<string, unknown>): Record<string, unknown> {
+  void app; void record;
+  return { ok: true, granted: shellCanDrawOverlay() };
+}
+
+/** 拉起悬浮窗授权页。 */
+export function runCustomAppDeviceOverlayRequest(app: InstalledCustomApp, record?: Record<string, unknown>): Record<string, unknown> {
+  void app; void record;
+  shellRequestOverlayPermission();
+  return { ok: true };
+}
+
 export async function executeCustomAppHostAction(
   app: InstalledCustomApp,
   rawAction: CustomAppHostAction,
@@ -2651,9 +2841,77 @@ export async function executeCustomAppHostAction(
     case "notification":
     case "ui.notification":
       return createCustomAppNotification(app, payload, onNotice);
+    case "shell.notify":
+      return runCustomAppShellNotify(payload);
+    case "device.alarm.set":
+      return runCustomAppDeviceAlarmSet(app, payload);
+    case "device.dnd.set":
+      return runCustomAppDeviceDnd(app, payload);
+    case "device.brightness.set":
+      return runCustomAppDeviceBrightness(app, payload);
+    case "device.apps.list":
+      return runCustomAppDeviceAppsList(app, payload);
+    case "device.foreground.get":
+      return runCustomAppDeviceForegroundApp(app, payload);
+    case "device.foreground.trace":
+      return runCustomAppDeviceForegroundTrace(app, payload);
+    case "device.screenshot":
+      return runCustomAppDeviceScreenshot();
+    case "device.lock.start":
+      return runCustomAppDeviceLockStart(app, payload);
+    case "device.lock.update":
+      return runCustomAppDeviceLockUpdate(app, payload);
+    case "device.lock.stop":
+      return runCustomAppDeviceLockStop(app, payload);
+    case "device.lock.status":
+      return runCustomAppDeviceLockStatus(app, payload);
+    case "device.lock.schedule":
+      return runCustomAppDeviceLockSchedule(app, payload);
+    case "device.lock.scheduleCancel":
+      return runCustomAppDeviceLockScheduleCancel(app, payload);
+    case "device.scheduledFocus.consume":
+      return runCustomAppScheduledFocusConsume(app, payload);
+    case "device.appLock.start":
+      return runCustomAppAppLockStart(app, payload);
+    case "device.appLock.stop":
+      return runCustomAppAppLockStop(app, payload);
+    case "device.appLock.status":
+      return runCustomAppAppLockStatus(app, payload);
+    case "device.appLock.trust":
+      return runCustomAppAppLockTrust(app, payload);
+    case "device.focusWidget.update":
+      return runCustomAppFocusWidgetUpdate(app, payload);
+    case "device.focusOverlay.update":
+      return runCustomAppFocusOverlayUpdate(app, payload);
+    case "device.focusOverlay.stop":
+      return runCustomAppFocusOverlayStop(app, payload);
+    case "device.focusOverlay.events":
+      return runCustomAppFocusOverlayEvents(app, payload);
+    case "device.focusWidget.pin":
+      return runCustomAppFocusWidgetPin(app, payload);
+    case "device.lock.taLine":
+      return runCustomAppDeviceLockTaLine(app, payload);
+    case "device.admin.status":
+      return runCustomAppDeviceAdminStatus(app, payload);
+    case "device.admin.request":
+      return runCustomAppDeviceAdminRequest(app, payload);
+    case "device.checkin.request":
+      return runCustomAppDeviceCheckinRequest(app, payload);
+    case "device.checkin.schedule":
+      return runCustomAppDeviceFocusPassCheckInSchedule(app, payload);
+    case "device.checkin.cancel":
+      return runCustomAppDeviceFocusPassCheckInCancel(app, payload);
+    case "device.lock.pendingApply":
+      return runCustomAppDeviceLockPendingApply(app, payload);
+    case "device.overlay.status":
+      return runCustomAppDeviceOverlayStatus(app, payload);
+    case "device.overlay.request":
+      return runCustomAppDeviceOverlayRequest(app, payload);
     case "db.update":
     case "app.data.update":
       return updateCustomAppDataRecord(app, payload);
+    case "app.clearData":
+      return runCustomAppHostClearData(app);
     case "badge":
     case "notifications.badge":
       if (payload.delta !== undefined) return incrementCustomAppBadge(app.id, Number(payload.delta) || 0);
@@ -2702,7 +2960,8 @@ function customAppHostActionNeedsChatStorage(actionType: string): boolean {
     || actionType === "chat.message"
     || actionType === "chat.sendMessage"
     || actionType === "chat.reply"
-    || actionType === "chat.contact";
+    || actionType === "chat.contact"
+    || actionType === "device.checkin.request";
 }
 
 function customAppHostActionNeedsSettingsStorage(actionType: string): boolean {
@@ -2714,7 +2973,7 @@ function customAppHostActionNeedsSettingsStorage(actionType: string): boolean {
 export async function runDueCustomAppTasks(onNotice?: HostNotice): Promise<number> {
   await hydrateKvDb();
   const now = Date.now();
-  const apps = new Map(loadInstalledCustomApps().map(app => [app.id, app]));
+  const apps = new Map(loadAllCustomApps().map(app => [app.id, app]));
   let tasks = loadCustomAppTasks();
   const due = tasks.filter(task => task.status === "pending" && new Date(task.runAt).getTime() <= now);
   if (due.length === 0) return 0;

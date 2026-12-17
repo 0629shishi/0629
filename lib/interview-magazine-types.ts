@@ -44,58 +44,20 @@ export const INTERVIEW_MAGAZINE_DEFAULT_MEMORY_PROMPT = [
   "不要使用任何系统、配置或模型相关术语。",
   "80-180 个中文字，不要标题、列表、JSON 或格式标记。",
 ].join("\n");
-export const INTERVIEW_DEFAULT_AUDIENCE_PROMPT = [
-  "根据本轮公开访谈实录生成简短、自然的现场观众讨论、弹幕或评论。可以感慨、好奇、接梗、轻松调侃，或礼貌地表达不同看法。",
-  "避免吵架、互怼、拉踩、人身攻击和煽动对立。不要冒充嘉宾或主持人，不编造台上没发生的事件，不暴露幕后提问来源。",
-].join("\n");
 
 export type InterviewTarget = "character" | "user";
-
-export type InterviewParticipation = "guest" | "spectator" | "backstage" | "host" | "flexible";
-export type InterviewFlow = "turns" | "all" | "all_user";
-export type InterviewOptions = {
-  readRecentMemory: boolean;
-  participation: InterviewParticipation;
-  flow: InterviewFlow;
-  sceneInstructions: string;
-  discussion: boolean;
-  questionAsHost: boolean;
-  guestGroups?: Record<string, number>;
-  audience?: { enabled?: boolean; apiConfigId?: string; prompt?: string };
-};
-export type InterviewLivePhase = "idle" | "opening" | "answering" | "awaiting_user" | "reacting" | "discussing" | "audience" | "stopped" | "error" | "done";
-export type InterviewAudienceComment = { name: string; content: string };
-export type InterviewAudienceRound = { round: number; questionId?: string; comments: InterviewAudienceComment[] };
-export type InterviewLiveSnapshot = {
-  messages: InterviewMessage[];
-  phase: InterviewLivePhase;
-  round: number;
-  userAsGuest: boolean;
-  question: string;
-  askUserAfterRound?: boolean;
-  userInput?: string;
-  questionInput?: string;
-  error?: string;
-  audienceRounds?: InterviewAudienceRound[];
-  audienceError?: string;
-  audienceAttemptedRound?: number;
-  questionId?: string;
-};
 
 export type InterviewMessage = {
   id: string;
   role: "host" | "character" | "user";
   content: string;
-  kind?: "intro" | "question" | "answer" | "outro" | "reaction" | "discussion";
-  status?: "streaming" | "complete" | "stopped" | "error";
+  kind?: "intro" | "question" | "answer" | "outro";
   target?: InterviewTarget;
   targetCharacterId?: string;
   targetCharacterName?: string;
   speakerCharacterId?: string;
   speakerName?: string;
   createdAt: string;
-  questionId?: string;
-  round?: number;
 };
 
 export type InterviewCharacterSnapshot = {
@@ -148,9 +110,6 @@ export type InterviewArticle = {
 };
 
 export type InterviewIssue = {
-  audienceRounds?: InterviewAudienceRound[];
-  memoryWrittenCharacterIds?: string[];
-  options?: InterviewOptions;
   id: string;
   issueNumber: number;
   theme: string;
@@ -173,8 +132,6 @@ export type InterviewIssue = {
 export type InterviewDraftStatus = "paused" | "error" | "awaiting_user" | "done";
 
 export type InterviewDraft = {
-  options?: InterviewOptions;
-  liveState?: InterviewLiveSnapshot;
   id: string;
   theme: string;
   characterIds: string[];

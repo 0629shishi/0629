@@ -1,11 +1,7 @@
-import {AV_SOURCES,scanAv,stripAv,restoreAv,type AvSelection} from "../av-backup";
 import JSZip from "jszip";
 import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
-import { createFavoriteExportTransform, type FavoriteExportEntity } from "../favorites-transfer";
 import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES } from "./modules";
-import { keepResidentImage, makeContentImagePlan, prepareContentImageKv, prepareContentImageRecord, type ContentImagePlan } from "../image-backup-plan";
-import type { ImageBackupSelection } from "../image-backup-sources";
 import { clearSource, exportSource, importSource, inspectSource } from "./idb";
 import { createMediaCollector, estimateValueBytes, utf8Bytes, type MediaCollector, type MediaResolver } from "./serializers";
 import type {
@@ -155,14 +151,6 @@ export async function inspectData(): Promise<DataSnapshot> {
 }
 
 export type BackupOptions = {
-  /** Local image bytes can be exported separately; all image references stay in the ordinary data. */
-  separateContentImages?: boolean;
-  imagePackage?: ImageBackupSelection;
-  avPackage?:AvSelection;
-  separateAv?:boolean;
-  contentImagePlan?: ContentImagePlan;
-  /** Standalone favorites export: all categories and account scopes for this entity. */
-  favoriteEntity?: FavoriteExportEntity;
   /** Strip embedded images/audio/video (keeps text/config/structure + avatars). */
   excludeMedia?: boolean;
   /** Keep only recent dynamic images; avatars and desktop/theme assets stay complete. */
@@ -182,13 +170,16 @@ const CLOUD_CREDENTIAL_MODULE: DataModuleId = "settings";
 const CLOUD_CREDENTIAL_SOURCE_INDEX = 900;
 
 // Modules whose media is kept even in "exclude media" mode (avatars are identity).
-const MEDIA_KEEP_MODULE_IDS = new Set<DataModuleId>(["characters", "desktop", "settings"]);
+const MEDIA_KEEP_MODULE_IDS = new Set<DataModuleId>(["characters"]);
 
 const MEDIA_DATAURL_RE = /^data:(?:image|audio|video|application\/octet-stream)/i;
 const MEDIA_MIN_BYTES = 2048;
 
 function stripMediaDeep(value: unknown): unknown {
   if (typeof value === "string") {
+    // media-store refs point to blobs stored out-of-band; keeping the URI while
+    // omitting the blob creates broken media cards after a light backup restore.
+    if (value.startsWith("media-store://")) return "";
     return value.length > MEDIA_MIN_BYTES && MEDIA_DATAURL_RE.test(value) ? "" : value;
   }
   if (Array.isArray(value)) return value.map(stripMediaDeep);
@@ -202,21 +193,24 @@ function stripMediaDeep(value: unknown): unknown {
 
 // KV / localStorage values are JSON strings; parse, strip nested data-URLs, re-stringify.
 function stripMediaInString(value: string): string {
-  if (typeof value !== "string" || value.length <= MEDIA_MIN_BYTES) return value;
+  if (typeof value !== "string") return value;
   if (MEDIA_DATAURL_RE.test(value)) return "";
-  if (/"data:(?:image|audio|video)/i.test(value)) {
-    try { return JSON.stringify(stripMediaDeep(JSON.parse(value))); } catch { return value; }
+  const mayContainMedia = value.includes("media-store://") || /"data:(?:image|audio|video)/i.test(value);
+  if (value.length <= MEDIA_MIN_BYTES && !mayContainMedia) return value;
+  if (mayContainMedia) {
+    try { return JSON.stringify(stripMediaDeep(JSON.parse(value))); }
+    catch { return value.replace(/media-store:\/\/[^\s"'\\]+/g, ""); }
   }
   return value;
 }
 
-function stripMediaFromSource(payload: SourceBackup, plan?:ContentImagePlan): SourceBackup {
+function stripMediaFromSource(payload: SourceBackup): SourceBackup {
   if (payload.type === "indexeddb") {
     return {
       ...payload,
       stores: payload.stores.map((store) => ({
         ...store,
-        records: store.records.map((record) => ({ ...record, value: keepResidentImage(plan,payload.dbName,store.name,record.value)?record.value:stripMediaDeep(record.value) })),
+        records: store.records.map((record) => ({ ...record, value: stripMediaDeep(record.value) })),
       })),
     };
   }
@@ -248,27 +242,18 @@ export async function buildSingleSourcePayload(
   const source = dataModule.sources[sourceIndex];
   if (!source) throw new Error(`找不到 ${dataModule.label} 的第 ${sourceIndex + 1} 个数据源`);
   const stripping = Boolean(options.excludeMedia) && !MEDIA_KEEP_MODULE_IDS.has(dataModule.id);
-  const moduleCollector = stripping && !options.contentImagePlan ? undefined : collector;
+  const moduleCollector = stripping ? undefined : collector;
   const imageCutoffMs = options.dynamicImageDays
     ? Date.now() - options.dynamicImageDays * 24 * 60 * 60 * 1000
     : undefined;
-  const favoriteSource = source.type === "indexeddb" && source.dbName === "AiPhoneFavoritesDB";
-  const missing:string[]=[];
-  const favoriteTransform = favoriteSource && !options.separateContentImages ? createFavoriteExportTransform(options.favoriteEntity, stripping, moduleCollector,missing) : undefined;
-  let sourcePayload = await exportSource(source, moduleCollector, stripping, imageCutoffMs,
-    async (value, storeName) => {
-      const prepared = options.contentImagePlan && source.type === "indexeddb" ? prepareContentImageRecord(options.contentImagePlan,source.dbName,storeName,value) : value;
-      if(options.separateAv && source.type==="indexeddb")return stripAv(source.dbName,storeName,prepared);
-      return favoriteTransform ? favoriteTransform(prepared,storeName) : prepared;
-    },(value,storeName)=>source.type==="indexeddb"&&keepResidentImage(options.contentImagePlan,source.dbName,storeName,value));
-  if (options.contentImagePlan) sourcePayload = prepareContentImageKv(options.contentImagePlan,sourcePayload);
-  if (stripping) sourcePayload = stripMediaFromSource(sourcePayload,options.contentImagePlan);
+  let sourcePayload = await exportSource(source, moduleCollector, stripping, imageCutoffMs);
+  if (stripping) sourcePayload = stripMediaFromSource(sourcePayload);
   const records = countSourceRecords(sourcePayload);
   const payload: ModulePayload = { moduleId: dataModule.id, sources: [sourcePayload] };
   const warnings = sourcePayload.type === "indexeddb" && sourcePayload.error
     ? [`「${dataModule.label}」${sourcePayload.error}`]
     : [];
-  return { payload, records, warnings:[...warnings,...missing] };
+  return { payload, records, warnings };
 }
 
 export async function buildBackupEnvelope(moduleIds?: DataModuleId[], options: BackupOptions = {}): Promise<BackupEnvelope> {
@@ -355,7 +340,6 @@ async function buildEnvelope(moduleIds?: DataModuleId[], options: BackupOptions 
  *  - 媒体每模块写完即从 collector 里松手（zip 自己持有引用），不攒到最后。
  */
 export async function createBackupBlob(moduleIds?: DataModuleId[], options: BackupOptions = {}): Promise<{ blob: Blob; manifest: BackupManifest; warnings: string[] }> {
-  if (options.separateContentImages || options.imagePackage) options = { ...options, contentImagePlan: await makeContentImagePlan() };
   const zip = new JSZip();
   const selectedModules = getSelectedModules(moduleIds);
   const warnings: string[] = [];
@@ -423,17 +407,6 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
     }
   }
 
-  if(options.avPackage){
-    const scan=await scanAv(options.avPackage,zip,writtenMedia);
-    totalBytes+=scan.addedBytes;
-    if(scan.missing.length)warnings.push("音视频缺失 "+scan.missing.length+" 处："+scan.missing.slice(0,3).join("、"));
-  }
-  if (options.imagePackage) {
-    const {appendImagePackage} = await import("../image-backup");
-    const extra = await appendImagePackage(zip,options.imagePackage,writtenMedia);
-    totalBytes += extra.addedBytes;
-    if (extra.scan.missing) warnings.push(`${extra.scan.missing} 个图片引用缺少可读取的原图，未包含在图片专项中。`);
-  }
   const manifest: BackupManifest = {
     format: "ai-phone-backup",
     version: BACKUP_FILE_VERSION,
@@ -442,8 +415,6 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
     modules: manifestModules,
     totalBytes,
     totalRecords,
-    ...(options.avPackage ? {avPackage:true}:{}),
-    ...(options.imagePackage ? { imagePackage: true } : {}),
     ...(options.excludeMedia ? { mediaExcluded: true } : {}),
     ...(!options.excludeMedia && options.dynamicImageDays ? { dynamicImageDays: options.dynamicImageDays } : {}),
   };
@@ -461,7 +432,7 @@ const ZIP_FLUSH_BYTES = 8 * 1024 * 1024;
  * 一片，几百 MB 的备份到这一步仍可能被系统杀页——前面省下来的全白省。改成边压边把
  * 分片封进 Blob（浏览器通常落盘），堆里任何时刻只留最后不到 8MB。
  */
-export function generateZipBlob(zip: JSZip): Promise<Blob> {
+function generateZipBlob(zip: JSZip): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const parts: Blob[] = [];
     // Cast 同 serializers.bytesToBlob：TS 5.7 把 Uint8Array 标成 <ArrayBufferLike>，
@@ -522,49 +493,11 @@ export async function readBackupBlob(blob: Blob): Promise<BackupEnvelope> {
 }
 
 /** Read only the tiny manifest for the import preview; module JSON stays compressed. */
-export async function readBackupManifest(blob: Blob, avOnly=false): Promise<BackupManifest> {
+export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
-  const manifest=manifestFile?await parseManifestFile(manifestFile):null;
-  const av=zip.file("av-manifest.json"),images=zip.file("image-manifest.json");
-  if(avOnly&&!av)throw Error("未找到音视频专项，请选择音视频 ZIP 或带音视频专项的常规包。");
-  if(!av&&!images){
-    if(!manifest)throw Error("未识别的备份文件");
-    return manifest;
-  }
-  const ids=new Set<DataModuleId>();
-  const avCounts:Record<string,number>={};
-  let createdAt=manifest?.createdAt;
-  if(av){
-    const data=JSON.parse(await av.async("string"));
-    if(data.format!=="float-av"||data.version!==1||!Array.isArray(data.entries))throw Error("音视频专项格式无效");
-    createdAt??=data.createdAt;
-    for(const e of data.entries){
-      if(!Array.isArray(e.bindings))throw Error("音视频位置无效");
-      for(const b of e.bindings){
-        if(!Object.hasOwn(AV_SOURCES,b.source))throw Error("音视频来源无效");
-        avCounts[b.source]=(avCounts[b.source]??0)+1;
-        ids.add(b.source==="review"?"memory":b.source==="music"?"apps":b.source==="favorites"?"favorites":"chat");
-      }
-    }
-    if(avOnly&&!ids.size)throw Error("专项包内没有可关联的音视频。");
-  }
-  if(images&&!avOnly){
-    const data=JSON.parse(await images.async("string"));
-    if(data.format!=="ai-phone-image-backup"||data.version!==1||!Array.isArray(data.images))throw Error("图片专项格式无效");
-    createdAt??=data.createdAt;
-    for(const e of data.images)for(const b of e.bindings)ids.add(imageModule(b));
-  }
-  const modules=avOnly?[]:[...manifest?.modules??[]];
-  for(const m of DATA_MODULES)if(ids.has(m.id)&&!modules.some(x=>x.id===m.id))modules.push({id:m.id,label:m.label+"（仅媒体）",records:0,bytes:0});
-  return {...(avOnly?{}:manifest),avCounts,format:"ai-phone-backup",version:manifest?.version??2,origin:avOnly?"special":manifest?.origin??"special",modules,
-    createdAt:createdAt||new Date().toISOString(),totalRecords:avOnly?0:manifest?.totalRecords??0,totalBytes:blob.size,imagePackage:!avOnly&&!!images,avPackage:!!av};
-}
-
-function imageModule(b:import("../image-backup-sources").ImageBinding):DataModuleId{
-  if(b.module==="favorites")return "favorites";
-  if(b.module!=="chat")return "creative";
-  return b.target.type==="idb"&&b.target.db==="AiPhoneMomentsDB"?"social":"chat";
+  if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
+  return parseManifestFile(manifestFile);
 }
 
 export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}): Promise<void> {
@@ -580,27 +513,22 @@ export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, o
 export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
-  if (manifestFile) await parseManifestFile(manifestFile);
-  else if(!options.avOnly) await readBackupManifest(blob);
+  if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
+  await parseManifestFile(manifestFile);
 
   const selected = moduleIds && moduleIds.length > 0 ? new Set(moduleIds) : null;
   const total: ImportResult = { added: 0, skipped: 0, overwritten: 0, errors: [] };
 
-  if(options.avOnly){
-    if(!zip.file("av-manifest.json"))throw Error("未找到音视频专项");
-    const av=await restoreAv(zip,selected,options.overwrite,false);
-    return {...total,av,errors:av.errors};
-  }
   // Pull each media binary straight from the zip, one at a time (low peak memory).
   // v1 backups have no media/ entries — markers there are inline base64, resolver is never hit.
   const invalidMedia = new Set<string>();
   const resolver: MediaResolver = async (ref) => {
     const file = zip.file(`media/${ref}.bin`);
-    if (!file) { invalidMedia.add(ref); throw Error("媒体文件缺失，保留原记录"); }
+    if (!file) { invalidMedia.add(ref); return null; }
     const media = await file.async("blob");
     if (await sha256BlobHex(media) !== ref) {
       invalidMedia.add(ref);
-      throw Error("媒体校验失败，保留原记录");
+      return null;
     }
     return media;
   };
@@ -608,7 +536,7 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
   // Process modules one at a time — never hold every module's parsed JSON at once
   // (the all-at-once parse of base64-laden modules is what OOM-crashed mobile WebKit).
   const fileNames = Object.keys(zip.files).filter((name) => name.startsWith("modules/") && name.endsWith(".json"));
-  for (const fileName of manifestFile ? fileNames : []) {
+  for (const fileName of fileNames) {
     const file = zip.file(fileName);
     if (!file) continue;
     let modulePayload: ModulePayload;
@@ -620,23 +548,9 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
       total.errors.push(`${fileName}: 解析失败`);
       continue;
     }
+    if (selected && !selected.has(modulePayload.moduleId)) continue;
     for (const sourcePayload of modulePayload.sources) {
-      const isFavorites = sourcePayload.type === "indexeddb" && sourcePayload.dbName === "AiPhoneFavoritesDB";
-      const effectiveModuleId = isFavorites ? "favorites" : modulePayload.moduleId;
-      // Older archives kept favorites inside social. Keep restoring those archives,
-      // and allow the Favorites app to extract just its own records from them.
-      const legacySocialSelected = isFavorites && modulePayload.moduleId === "social" && selected?.has("social");
-      if (selected && !selected.has(effectiveModuleId) && !legacySocialSelected) continue;
-      if (effectiveModuleId === "favorites" && (!isFavorites || sourcePayload.stores.some(store => store.name !== "items" || store.keyPath !== "id" || store.autoIncrement))) {
-        total.errors.push("收藏备份包含不支持的数据源，已跳过");
-        continue;
-      }
-      const sourceResolver: MediaResolver = isFavorites ? async ref => {
-        const media = await resolver(ref);
-        if (!media) throw new Error("收藏媒体缺失或损坏，未写入该条收藏");
-        return media;
-      } : resolver;
-      const result = await importSource(sourcePayload, Boolean(options.overwrite), sourceResolver,undefined,true);
+      const result = await importSource(sourcePayload, Boolean(options.overwrite), resolver);
       total.added += result.added;
       total.skipped += result.skipped;
       total.overwritten += result.overwritten;
@@ -646,27 +560,6 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
 
   if (invalidMedia.size > 0) {
     total.errors.push(`${invalidMedia.size} 个媒体对象缺失或损坏，部分图片/文件可能丢失`);
-  }
-
-  const av=await restoreAv(zip,selected,options.overwrite);
-  if(av.pending||av.restored||av.skipped||av.errors.length||zip.file("av-manifest.json"))total.av=av;
-  total.errors.push(...av.errors);
-  const images = await import("../image-backup");
-  const acceptsImage=(b:import("../image-backup-sources").ImageBinding)=>!selected||selected.has(imageModule(b));
-  if (zip.file("image-manifest.json")) {
-    const allowed = selected ? new Set<import("../image-backup-sources").ImageBackupModule>([
-      ...(selected.has("favorites") ? ["favorites"] as const : []),
-      ...(selected.has("creative") ? ["story","facing","dwelling"] as const : []),
-      ...(selected.has("chat") || selected.has("social") ? ["chat"] as const : []),
-    ]) : undefined;
-    total.images = await images.importImagePackageZip(zip,allowed,options.overwrite,acceptsImage);
-    total.errors.push(...total.images.errors);
-  }
-  if(!manifestFile)return total;
-  const pending = await images.retryPendingImageImports(acceptsImage);
-  if(pending.restored || pending.pending || pending.errors.length) {
-    total.images = {restored:(total.images?.restored??0)+pending.restored,skipped:(total.images?.skipped??0)+pending.skipped,pending:pending.pending,errors:[...(total.images?.errors??[]),...pending.errors]};
-    total.errors.push(...pending.errors);
   }
 
   return total;

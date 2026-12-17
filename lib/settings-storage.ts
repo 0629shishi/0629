@@ -2,8 +2,8 @@ import type {
     GenerationParameterKey,
     PresetConfig,
     WorldBookConfig,
-    WorldBookFolder,
     WorldBookEntry,
+    WorldBookFolder,
     RegexConfig,
     RegexRule,
     ApiConfig,
@@ -18,7 +18,7 @@ import type {
 } from "./settings-types";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { createBuiltinPreset, BUILTIN_PRESET_VERSION } from "./builtin-preset";
-import { normalizeFaceCrop } from "./face-crop";
+import { createBuiltinAppPrompts } from "./builtin-app-prompts";
 import {
     NOVELAI_DEFAULT_MODEL,
     NOVELAI_DEFAULT_NOISE_SCHEDULE,
@@ -38,6 +38,7 @@ import {
     readPresetsCache, writePresetsCache,
     writePresetsCacheAsync,
     readWorldBooksCache, writeWorldBooksCache,
+    readWorldBookFoldersCache, writeWorldBookFoldersCache,
     readRegexesCache, writeRegexesCache,
     hydrateSettingsDb,
 } from "./settings-db";
@@ -178,6 +179,54 @@ function preserveCustomAppPresetPrompts(fresh: PresetConfig, previous: PresetCon
     };
 }
 
+/**
+ * 内置 APP 的提示词条目按需补齐：只追加缺失项并插入到 shortTermMemory 之前，
+ * 不覆盖用户已修改的内容，也不升 BUILTIN_PRESET_VERSION（升版本会冲掉用户自定义）。
+ */
+function mergeMissingBuiltinAppPrompts(existing: PresetConfig): PresetConfig {
+    const freshPrompts = createBuiltinAppPrompts();
+    /* 先按 identifier / 名称去重：历史版本可能把同一条内置条目写了两份 */
+    const seenId = new Set<string>();
+    const seenName = new Set<string>();
+    const dedupedPrompts = (existing.prompts ?? []).filter((prompt) => {
+        const key = String(prompt.identifier || "");
+        const nameKey = String(prompt.name || "").trim();
+        if (key && seenId.has(key)) return false;
+        if (nameKey && seenName.has(nameKey)) return false;
+        if (key) seenId.add(key);
+        if (nameKey) seenName.add(nameKey);
+        return true;
+    });
+    if (dedupedPrompts.length !== (existing.prompts ?? []).length) {
+        existing = { ...existing, prompts: dedupedPrompts };
+    }
+    // 生活现场输出协议是内置协议，旧版本没有 image_brief 字段；用户不一定手动改过它。
+    // 只在内容明显是旧协议（没有 image_brief）时刷新，保留 enabled/顺序/名称，不动其他自定义提示词。
+    const refreshedPrompts = dedupedPrompts.map(prompt => {
+        if (prompt.identifier !== "life_scene_output_contract") return prompt;
+        const content = typeof prompt.content === "string" ? prompt.content : "";
+        if (!content.includes("生活现场输出协议") || content.includes("image_brief")) return prompt;
+        const fresh = freshPrompts.find(item => item.identifier === prompt.identifier);
+        return fresh ? { ...prompt, content: fresh.content } : prompt;
+    });
+    if (refreshedPrompts.some((prompt, index) => prompt !== dedupedPrompts[index])) {
+        existing = { ...existing, prompts: refreshedPrompts };
+    }
+    const existingIds = new Set(refreshedPrompts.map(prompt => prompt.identifier));
+    const missing = freshPrompts.filter(prompt => !existingIds.has(prompt.identifier));
+    if (missing.length === 0) return existing;
+
+    const order = [...(existing.prompt_order ?? [])];
+    let cursor = order.findIndex(entry => entry.identifier === "shortTermMemory" || entry.identifier === "chatHistory");
+    if (cursor < 0) cursor = order.length;
+    for (const prompt of missing) {
+        if (order.some(entry => entry.identifier === prompt.identifier)) continue;
+        order.splice(cursor, 0, { identifier: prompt.identifier, enabled: true });
+        cursor += 1;
+    }
+    return { ...existing, prompts: [...(existing.prompts ?? []), ...missing], prompt_order: order };
+}
+
 
 // --- Presets ──────────────────────────────────────────
 
@@ -195,15 +244,96 @@ export function loadPresets(): PresetConfig[] {
             presets.unshift(builtin);
             savePresets(presets);
             shouldPersistCleanup = false;
-        } else if ((existingBuiltin.builtInVersion ?? 0) < BUILTIN_PRESET_VERSION) {
+        } else {
+            /* 内置副本的定向迁移：只修「专注陪伴」条目的作用域/名称/顺序，
+               不动用户改过的内容，也不需要升版本号（升版本会重写出厂内容）。 */
+            const focusEntry = (existingBuiltin.prompts ?? []).find(p => p.identifier === "focus_companion_proactive");
+            if (focusEntry && (focusEntry.tags ?? []).length === 0) {
+                focusEntry.tags = ["chat", "text"];
+                focusEntry.name = "◇ 专注陪伴·主动推进";
+                const order = [...(existingBuiltin.prompt_order ?? [])];
+                const idx = order.findIndex(o => o.identifier === "focus_companion_proactive");
+                const toolsIdx = order.findIndex(o => o.identifier === "chat_tools");
+                if (idx >= 0 && toolsIdx >= 0 && idx !== toolsIdx - 1) {
+                    const [entry] = order.splice(idx, 1);
+                    const newToolsIdx = order.findIndex(o => o.identifier === "chat_tools");
+                    order.splice(newToolsIdx >= 0 ? newToolsIdx : order.length, 0, entry);
+                    existingBuiltin.prompt_order = order;
+                }
+                savePresets(presets);
+                shouldPersistCleanup = false;
+            }
+            if ((existingBuiltin.builtInVersion ?? 0) < BUILTIN_PRESET_VERSION) {
             const fresh = preserveCustomAppPresetPrompts(createBuiltinPreset(), existingBuiltin);
             fresh.id = existingBuiltin.id;
             const idx = presets.indexOf(existingBuiltin);
             presets[idx] = fresh;
             savePresets(presets);
             shouldPersistCleanup = false;
-        } else if (shouldPersistCleanup) {
-            savePresets(presets);
+            } else if (shouldPersistCleanup) {
+                savePresets(presets);
+            }
+        }
+
+        /* 归一化：清掉历史遗留的「专注陪伴」重复条目（旧名含「角色陪伴专注」），
+           并把保留的那条统一成新名称与线上聊天作用域。 */
+        let normalizedAny = false;
+        for (const preset of presets) {
+            const prompts = preset.prompts ?? [];
+            const focus = prompts.find(p => p.identifier === "focus_companion_proactive");
+            const legacy = prompts.find(p => p.identifier !== "focus_companion_proactive" && String(p.name || "").indexOf("角色陪伴专注") >= 0);
+            if (legacy) {
+                const legacyId = legacy.identifier;
+                preset.prompts = prompts.filter(p => p.identifier !== legacyId);
+                preset.prompt_order = (preset.prompt_order ?? []).filter(o => o.identifier !== legacyId);
+                normalizedAny = true;
+            }
+            if (focus) {
+                if ((focus.tags ?? []).length === 0) { focus.tags = ["chat", "text"]; normalizedAny = true; }
+                if (String(focus.name || "").indexOf("专注陪伴") < 0) { focus.name = "◇ 专注陪伴·主动推进"; normalizedAny = true; }
+            }
+        }
+        if (normalizedAny) savePresets(presets);
+
+        // 自定义预设也可能复制了旧的生活现场输出协议，甚至复制成两条。协议新增
+        // image_brief 后，旧条目的「不要输出这些字段之外的字段」会让模型拒绝新字段。
+        // 这里逐预设去重，并只把旧协议刷成最新内容。
+        const freshContract = createBuiltinAppPrompts().find(prompt => prompt.identifier === "life_scene_output_contract");
+        let contractRefreshed = false;
+        if (freshContract) {
+            for (const preset of presets) {
+                const prompts = preset.prompts ?? [];
+                const contracts = prompts.filter(prompt => prompt.identifier === "life_scene_output_contract");
+                if (contracts.length > 1) {
+                    const keep = contracts[0];
+                    preset.prompts = prompts.filter(prompt => prompt === keep || prompt.identifier !== "life_scene_output_contract");
+                    let keptOrder = false;
+                    preset.prompt_order = (preset.prompt_order ?? []).filter(entry => {
+                        if (entry.identifier !== "life_scene_output_contract") return true;
+                        if (keptOrder) return false;
+                        keptOrder = true;
+                        return true;
+                    });
+                    contractRefreshed = true;
+                }
+                for (const prompt of preset.prompts ?? []) {
+                    if (prompt.identifier !== "life_scene_output_contract") continue;
+                    if (String(prompt.content || "").includes("image_brief")) continue;
+                    prompt.content = freshContract.content;
+                    contractRefreshed = true;
+                }
+            }
+        }
+        if (contractRefreshed) savePresets(presets);
+
+        // 内置 APP 的提示词条目按需补齐（只追加缺失项，保留用户已改内容）。
+        const builtinPreset = presets.find(p => p.builtIn);
+        if (builtinPreset) {
+            const merged = mergeMissingBuiltinAppPrompts(builtinPreset);
+            if (merged !== builtinPreset) {
+                presets[presets.indexOf(builtinPreset)] = merged;
+                savePresets(presets);
+            }
         }
 
         return presets;
@@ -422,27 +552,27 @@ export function saveWorldBooks(books: WorldBookConfig[]): void {
     writeWorldBooksCache(books);
 }
 
-const WORLD_BOOK_FOLDERS_KEY = "settings_worldbook_folders_v1";
-
 export function loadWorldBookFolders(): WorldBookFolder[] {
     if (typeof window === "undefined") return [];
-    try {
-        const parsed = JSON.parse(kvGet(WORLD_BOOK_FOLDERS_KEY) || "[]") as unknown;
-        if (!Array.isArray(parsed)) return [];
-        return parsed
-            .filter((item): item is WorldBookFolder => Boolean(item && typeof item === "object" && typeof (item as WorldBookFolder).id === "string" && typeof (item as WorldBookFolder).name === "string"))
-            .sort((left, right) => left.order - right.order || left.createdAt - right.createdAt);
-    } catch {
-        return [];
-    }
+    return [...readWorldBookFoldersCache()];
 }
 
 export function saveWorldBookFolders(folders: WorldBookFolder[]): void {
     if (typeof window === "undefined") return;
-    kvSet(WORLD_BOOK_FOLDERS_KEY, JSON.stringify(folders));
+    writeWorldBookFoldersCache(folders);
 }
 
-export function createWorldBook(name: string): WorldBookConfig {
+export function createWorldBookFolder(name: string): WorldBookFolder {
+    const now = getNow();
+    return {
+        id: generateId("wb-folder"),
+        name,
+        createdAt: now,
+        updatedAt: now,
+    };
+}
+
+export function createWorldBook(name: string, folderId?: string): WorldBookConfig {
     const now = getNow();
     return {
         id: generateId("wb"),
@@ -450,6 +580,7 @@ export function createWorldBook(name: string): WorldBookConfig {
         description: "",
         createdAt: now,
         updatedAt: now,
+        ...(folderId ? { folderId } : {}),
         entries: []
     };
 }
@@ -490,6 +621,10 @@ export function parseWorldBookFromJson(text: string): WorldBookConfig | null {
         if (isUnsupportedWorldBookFormat(obj)) throw new Error(UNSUPPORTED_IMPORT_FORMAT);
 
         const wb = createWorldBook(obj.name || "导入的世界书");
+        // 导出时 folderId 随整个对象写出；旧 JSON 没有该字段 => 根目录。
+        if (typeof obj.folderId === "string" && obj.folderId.trim()) {
+            wb.folderId = obj.folderId.trim();
+        }
         if (Array.isArray(obj.entries)) {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const parsedEntries = obj.entries.map((e: any) => parseWorldBookEntry(e));
@@ -716,16 +851,14 @@ export const DEFAULT_IMAGE_GENERATION_SETTINGS: ImageGenerationSettings = {
     size: "1024x1024",
     quality: "auto",
     extraPrompt: "",
+    referenceImageMode: "multi",
     novelai: {
         apiKey: "",
         requestMode: "direct",
-        customUrlEnabled: false,
-        customUrl: "",
         activePresetId: DEFAULT_NOVELAI_PRESET.id,
         presets: [DEFAULT_NOVELAI_PRESET],
     },
     characterReferences: {},
-    userReferences: {},
     imageHosting: {
         provider: "none",
         imgbbApiKey: "",
@@ -774,48 +907,23 @@ function normalizeImageGenerationSettings(settings: Partial<ImageGenerationSetti
         : {};
     const refs: ImageGenerationSettings["characterReferences"] = {};
     for (const [characterId, rawRef] of Object.entries(rawRefs)) {
+        if (characterId === "__group__") continue;
         if (!rawRef || typeof rawRef !== "object") continue;
         const crop = rawRef.faceCrop;
+        const size = crop && typeof crop.size === "number" ? Math.max(0.18, Math.min(1, crop.size)) : 0.46;
         refs[characterId] = {
             assetId: typeof rawRef.assetId === "string" && rawRef.assetId ? rawRef.assetId : undefined,
             updatedAt: typeof rawRef.updatedAt === "number" ? rawRef.updatedAt : Date.now(),
             featurePrompt: typeof rawRef.featurePrompt === "string" ? rawRef.featurePrompt : "",
-            novelAiFeaturePromptEnabled: rawRef.novelAiFeaturePromptEnabled !== false,
             enabled: rawRef.enabled !== false,
             selfieOnly: rawRef.selfieOnly !== false,
-            faceCrop: normalizeFaceCrop(crop),
-            anchors: Array.isArray(rawRef.anchors)
-                ? rawRef.anchors.flatMap((anchor, index) => {
-                    if (!anchor || typeof anchor !== "object") return [];
-                    const category = anchor.category === "accessory" || anchor.category === "clothing"
-                        || anchor.category === "feature" || anchor.category === "other"
-                        ? anchor.category
-                        : "other";
-                    return [{
-                        id: typeof anchor.id === "string" && anchor.id ? anchor.id : `anchor_${characterId}_${index}`,
-                        name: typeof anchor.name === "string" ? anchor.name : "未命名锚点",
-                        category,
-                        description: typeof anchor.description === "string" ? anchor.description : "",
-                        assetId: typeof anchor.assetId === "string" && anchor.assetId ? anchor.assetId : undefined,
-                        enabled: anchor.enabled !== false,
-                        updatedAt: typeof anchor.updatedAt === "number" ? anchor.updatedAt : Date.now(),
-                    }];
-                })
-                : [],
-        };
-    }
-    const rawUserRefs = settings?.userReferences && typeof settings.userReferences === "object"
-        ? settings.userReferences
-        : {};
-    const userReferences: NonNullable<ImageGenerationSettings["userReferences"]> = {};
-    for (const [identityId, rawRef] of Object.entries(rawUserRefs)) {
-        if (!rawRef || typeof rawRef !== "object") continue;
-        const crop = rawRef.faceCrop;
-        userReferences[identityId] = {
-            assetId: typeof rawRef.assetId === "string" && rawRef.assetId ? rawRef.assetId : undefined,
-            updatedAt: typeof rawRef.updatedAt === "number" ? rawRef.updatedAt : Date.now(),
-            enabled: rawRef.enabled !== false,
-            faceCrop: normalizeFaceCrop(crop),
+            faceCrop: crop && typeof crop.x === "number" && typeof crop.y === "number"
+                ? {
+                    x: Math.max(0, Math.min(1, crop.x)),
+                    y: Math.max(0, Math.min(1, crop.y)),
+                    size,
+                }
+                : { x: 0.27, y: 0.12, size: 0.46 },
         };
     }
     const provider = settings?.provider === "novelai" ? "novelai" : "openai";
@@ -854,7 +962,7 @@ function normalizeImageGenerationSettings(settings: Partial<ImageGenerationSetti
     const activeOpenAiPreset = openaiPresets.find(preset => preset.id === activeOpenAiPresetId) || openaiPresets[0];
 
     const rawNai = settings?.novelai;
-    let naiPresets = Array.isArray(rawNai?.presets) && rawNai.presets.length > 0
+    const naiPresets = Array.isArray(rawNai?.presets) && rawNai.presets.length > 0
         ? rawNai.presets.map((p, idx) => normalizeNovelAiPreset(p, idx))
         : [DEFAULT_NOVELAI_PRESET];
     let activePresetId = typeof rawNai?.activePresetId === "string" ? rawNai.activePresetId : naiPresets[0].id;
@@ -867,8 +975,6 @@ function normalizeImageGenerationSettings(settings: Partial<ImageGenerationSetti
         requestMode: rawNai?.requestMode === "server" || rawNai?.requestMode === "direct"
             ? rawNai.requestMode
             : requestMode,
-        customUrlEnabled: rawNai?.customUrlEnabled === true,
-        customUrl: typeof rawNai?.customUrl === "string" ? rawNai.customUrl.trim() : "",
         activePresetId,
         presets: naiPresets,
     };
@@ -888,7 +994,6 @@ function normalizeImageGenerationSettings(settings: Partial<ImageGenerationSetti
         activeOpenAiPresetId,
         novelai,
         characterReferences: refs,
-        userReferences,
         imageHosting: {
             ...DEFAULT_IMAGE_GENERATION_SETTINGS.imageHosting,
             ...hosting,
@@ -1086,18 +1191,10 @@ export function setCharacterBinding(config: BindingConfig, binding: CharacterBin
     return { ...config, characterBindings: newBindings };
 }
 
-/** Global and local selections may refer to the same book. Keep one copy by ID. */
-export function mergeGlobalWorldBookIds(config: BindingConfig, selectedIds?: readonly string[]): string[] {
-    const globalIds = config.globalDefaults.worldBookIds ?? [];
-    const activeIds = selectedIds?.length ? selectedIds : globalIds;
-    return [...new Set(config.stackGlobalWorldBooks === false ? activeIds : [...globalIds, ...activeIds])];
-}
-
 /**
  * Cascade resolution: global defaults → APP defaults → character defaults → character APP overrides.
  * Effective priority: character binding > APP binding > global binding.
  * undefined/empty fields mean "inherit from parent level".
- * The effective world-book selection can also include the global books.
  */
 export function resolveBinding(
     config: BindingConfig,
@@ -1132,8 +1229,10 @@ export function resolveBinding(
         applySlot(config.appDefaults[appId]!, false);
     }
 
+    if (!characterId) return resolved;
+
     // Apply character defaults
-    const charBinding = characterId ? config.characterBindings.find(b => b.characterId === characterId) : undefined;
+    const charBinding = config.characterBindings.find(b => b.characterId === characterId);
     if (charBinding) {
         applySlot(charBinding.defaults);
     }
@@ -1143,8 +1242,6 @@ export function resolveBinding(
         applySlot(charBinding.appOverrides[appId]!, false);
     }
 
-    const worldBookIds = mergeGlobalWorldBookIds(config, resolved.worldBookIds);
-    resolved.worldBookIds = worldBookIds.length ? worldBookIds : undefined;
     return resolved;
 }
 
@@ -1181,9 +1278,6 @@ type LegacyOverride = {
 // --- Follow-up Config ──────────────────────────────────────────
 
 export type FollowUpConfig = {
-    /** 开启后默认关闭所有角色追发，仅 allowCharacterIds 中的角色例外。 */
-    disableAllCharacters: boolean;
-    allowCharacterIds: string[];
     prompt: string;              // 追发提示词，支持 {{count}} {{delay}} 占位符
     anxietyThreshold: number;    // 触发阈值（默认 50，0-100）
     anxietyFieldName: string;    // 状态值字段名（默认 "焦虑值"）
@@ -1202,8 +1296,6 @@ const DEFAULT_FOLLOW_UP_PROMPT = `你已经在未收到{{user}}回复的情况�
 
 export function getDefaultFollowUpConfig(): FollowUpConfig {
     return {
-        disableAllCharacters: false,
-        allowCharacterIds: [],
         prompt: DEFAULT_FOLLOW_UP_PROMPT,
         anxietyThreshold: 50,
         anxietyFieldName: "焦虑值",
@@ -1226,10 +1318,6 @@ export function loadFollowUpConfig(): FollowUpConfig {
         const parsed = JSON.parse(raw) as Partial<FollowUpConfig>;
         const defaults = getDefaultFollowUpConfig();
         return {
-            disableAllCharacters: parsed.disableAllCharacters === true,
-            allowCharacterIds: Array.isArray(parsed.allowCharacterIds)
-                ? Array.from(new Set(parsed.allowCharacterIds.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim())))
-                : defaults.allowCharacterIds,
             prompt: typeof parsed.prompt === "string" && parsed.prompt.trim() ? parsed.prompt : defaults.prompt,
             anxietyThreshold: typeof parsed.anxietyThreshold === "number" ? Math.max(0, Math.min(100, parsed.anxietyThreshold)) : defaults.anxietyThreshold,
             anxietyFieldName: typeof parsed.anxietyFieldName === "string" && parsed.anxietyFieldName.trim() ? parsed.anxietyFieldName : defaults.anxietyFieldName,

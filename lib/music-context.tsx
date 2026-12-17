@@ -3,10 +3,12 @@
 
 import { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import type { MusicTrack } from "./music-storage";
-import { getAudioBlob, markTrackPlayed } from "./music-storage";
-import { findPlayableMatch, getNeteaseLyrics, getNeteaseLyricData, getNeteasePlayUrl, getNeteasePlayInfo, getNeteaseSongDetail } from "./music-service";
+import { getAudioBlob, loadAllTracks, markTrackPlayed } from "./music-storage";
+import { findPlayableMatch, getNeteaseLyrics, getNeteasePlayUrl, getNeteasePlayInfo, getNeteaseSongDetail } from "./music-service";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { registerMusicControlBridge } from "./music-control-bridge";
+import { clearWebMusicSession, updateWebMusicSession } from "./shell-music";
+import { recordMusicPlay, writeNowPlaying } from "./music-stats";
 
 // ── Types ──
 
@@ -95,6 +97,10 @@ function persistQueue(q: MusicTrack[]): void {
 export function MusicProvider({ children }: { children: ReactNode }) {
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const blobUrlRef = useRef<string | null>(null);
+    const currentTrackRef = useRef<MusicTrack | null>(null);
+    const countedTrackRef = useRef<string | null>(null);
+    const listenedSecondsRef = useRef(0);
+    const lastObservedTimeRef = useRef(0);
 
     const [currentTrack, setCurrentTrack] = useState<MusicTrack | null>(null);
     const [isPlaying, setIsPlaying] = useState(false);
@@ -111,28 +117,26 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         persistQueue(queue);
     }, [queue]);
 
-    // 自动补全网易云当前歌曲的歌词与译文（解决从外部/一起听选歌播放时无歌词问题）
+    // Local cover/lyrics/metadata edits should update the currently playing track
+    // (and queue) without restarting audio.
     useEffect(() => {
-        const track = currentTrack;
-        if (!track || !track.id.startsWith("netease_")) return;
-        if (track.lyrics !== undefined && track.tlyrics !== undefined) return;
-        const nid = parseInt(track.id.replace("netease_", ""), 10);
-        if (!nid) return;
-        let cancelled = false;
-        getNeteaseLyricData(nid).then(data => {
-            if (cancelled) return;
-            setCurrentTrack(prev => {
-                if (!prev || prev.id !== track.id) return prev;
-                if (prev.lyrics === data.lyrics && prev.tlyrics === data.tlyrics) return prev;
-                return {
-                    ...prev,
-                    lyrics: prev.lyrics || data.lyrics,
-                    tlyrics: prev.tlyrics || data.tlyrics,
-                };
+        const onLibraryUpdated = () => {
+            const current = currentTrackRef.current;
+            if (!current) return;
+            void loadAllTracks().then((tracks) => {
+                const fresh = tracks.find((track) => track.id === current.id);
+                const now = currentTrackRef.current;
+                if (!fresh || !now || now.id !== fresh.id) return;
+                if (fresh.coverUrl === now.coverUrl && fresh.title === now.title && fresh.artist === now.artist && fresh.lyrics === now.lyrics) return;
+                const merged: MusicTrack = { ...now, coverUrl: fresh.coverUrl, title: fresh.title, artist: fresh.artist, lyrics: fresh.lyrics };
+                currentTrackRef.current = merged;
+                setCurrentTrack(merged);
+                setQueueRaw((previous) => previous.map((item) => item.id === merged.id ? { ...item, coverUrl: merged.coverUrl, title: merged.title, artist: merged.artist, lyrics: merged.lyrics } : item));
             });
-        }).catch(() => {});
-        return () => { cancelled = true; };
-    }, [currentTrack?.id]);
+        };
+        window.addEventListener("music-library-updated", onLibraryUpdated);
+        return () => window.removeEventListener("music-library-updated", onLibraryUpdated);
+    }, []);
 
     /** Wrapped setQueue with max size enforcement */
     const setQueue = useCallback((tracks: MusicTrack[]) => {
@@ -147,6 +151,27 @@ export function MusicProvider({ children }: { children: ReactNode }) {
 
         audio.addEventListener("timeupdate", () => {
             setCurrentTime(audio.currentTime);
+            const observedTime = audio.currentTime;
+            const delta = observedTime - lastObservedTimeRef.current;
+            if (delta > 0 && delta <= 3.5) listenedSecondsRef.current += delta;
+            lastObservedTimeRef.current = observedTime;
+            const track = currentTrackRef.current;
+            if (!track || countedTrackRef.current === track.id || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+            // Count once after genuinely listening to half the song, capped at 30 seconds.
+            // Large jumps caused by seeking do not add to listened time.
+            const threshold = Math.min(30, Math.max(3, audio.duration * 0.5));
+            if (listenedSecondsRef.current < threshold) return;
+            countedTrackRef.current = track.id;
+            const playedAt = new Date().toISOString();
+            void markTrackPlayed(track.id, playedAt).catch(() => undefined);
+            const stat = recordMusicPlay(track);
+            const nextCount = stat?.playCount ?? (Math.max(0, Number(track.playCount) || 0) + 1);
+            const updated = { ...track, lastPlayedAt: playedAt, playCount: nextCount };
+            currentTrackRef.current = updated;
+            setCurrentTrack(updated);
+            setQueueRaw((previous) => previous.map((item) => item.id === updated.id
+                ? { ...item, lastPlayedAt: playedAt, playCount: nextCount }
+                : item));
         });
         audio.addEventListener("loadedmetadata", () => {
             setDuration(audio.duration || 0);
@@ -154,16 +179,8 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         audio.addEventListener("ended", () => {
             handleTrackEnd();
         });
-        audio.addEventListener("pause", () => setIsPlaying(false));
-        audio.addEventListener("play", () => setIsPlaying(true));
-        audio.addEventListener("error", () => {
-            setIsPlaying(false);
-            setCurrentTime(0);
-            setDuration(0);
-            window.dispatchEvent(new CustomEvent("music-playback-failed", {
-                detail: { message: "音频加载失败，可能是 VIP 歌曲或版权限制" }
-            }));
-        });
+        audio.addEventListener("pause", () => { lastObservedTimeRef.current = audio.currentTime; setIsPlaying(false); });
+        audio.addEventListener("play", () => { lastObservedTimeRef.current = audio.currentTime; setIsPlaying(true); });
 
         return () => {
             audio.pause();
@@ -218,36 +235,40 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         }
     }, []);
 
-    const loadAndPlay = useCallback(async (track: MusicTrack, canPlay?: () => boolean) => {
+    const loadAndPlay = useCallback(async (track: MusicTrack) => {
         const audio = audioRef.current;
-        if (!audio || canPlay?.() === false) return false;
-
-        const online = track.id.startsWith("netease_");
-        const source = online ? await getNeteasePlayUrl(parseInt(track.id.replace("netease_", ""), 10))
-            : await getAudioBlob(track.id);
-        if (!source || canPlay?.() === false) return false;
+        if (!audio) return;
 
         cleanupBlobUrl();
         audio.pause();
-        if (typeof source === "string") {
-            audio.src = source;
+
+        // Netease tracks: fetch play URL from API
+        if (track.id.startsWith("netease_")) {
+            const nid = parseInt(track.id.replace("netease_", ""), 10);
+            const playUrl = await getNeteasePlayUrl(nid);
+            if (!playUrl) return;
+            audio.src = playUrl;
         } else {
-            const url = URL.createObjectURL(source);
+            // Local tracks: load blob from IndexedDB
+            const blob = await getAudioBlob(track.id);
+            if (!blob) return;
+            const url = URL.createObjectURL(blob);
             blobUrlRef.current = url;
             audio.src = url;
-            const playedAt = new Date().toISOString();
-            void markTrackPlayed(track.id, playedAt).catch(() => undefined);
-            track = { ...track, lastPlayedAt: playedAt };
         }
 
+        currentTrackRef.current = track;
+        countedTrackRef.current = null;
+        listenedSecondsRef.current = 0;
+        lastObservedTimeRef.current = 0;
         setCurrentTrack(track);
         setCurrentTime(0);
+
         try {
             await audio.play();
         } catch {
             // Autoplay blocked — user interaction needed
         }
-        return true;
     }, [cleanupBlobUrl]);
 
     const playTrack = useCallback((track: MusicTrack) => {
@@ -263,6 +284,10 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         cleanupBlobUrl();
         audio.pause();
         audio.src = url;
+        currentTrackRef.current = track;
+        countedTrackRef.current = null;
+        listenedSecondsRef.current = 0;
+        lastObservedTimeRef.current = 0;
         setCurrentTrack(track);
         setCurrentTime(0);
         audio.play().catch(() => {});
@@ -336,6 +361,8 @@ export function MusicProvider({ children }: { children: ReactNode }) {
             audio.currentTime = 0;
         }
         cleanupBlobUrl();
+        currentTrackRef.current = null;
+        countedTrackRef.current = null;
         setCurrentTrack(null);
         setIsPlaying(false);
         setCurrentTime(0);
@@ -359,54 +386,46 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     const openFullPlayer = useCallback(() => { setFloatDismissed(false); setShowFullPlayer(true); }, []);
     const closeFullPlayer = useCallback(() => setShowFullPlayer(false), []);
 
-    const playResolvedTrack = useCallback(async (track: MusicTrack, canPlay?: () => boolean): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
-        if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
+    const playResolvedTrack = useCallback(async (track: MusicTrack): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
+        setFloatDismissed(false);
+        setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
 
         if (track.id.startsWith("netease_")) {
             const nid = parseInt(track.id.replace("netease_", ""), 10);
             const info = await getNeteasePlayInfo(nid);
             const url = info.url;
             if (!url) return { ok: false, message: info.reason || "没有找到可播放的音乐" };
-            const [detail, lyricData] = await Promise.all([
+            const [detail, lyrics] = await Promise.all([
                 getNeteaseSongDetail(nid).catch(() => null),
-                getNeteaseLyricData(nid).catch(() => ({ lyrics: "", tlyrics: "" })),
+                getNeteaseLyrics(nid).catch(() => ""),
             ]);
             const resolvedTrack: MusicTrack = {
                 ...track,
                 title: detail?.name || track.title,
                 artist: detail?.artists || track.artist,
                 coverUrl: detail?.coverUrl || track.coverUrl,
-                lyrics: lyricData.lyrics || track.lyrics,
-                tlyrics: lyricData.tlyrics || track.tlyrics,
+                lyrics: lyrics || track.lyrics,
             };
-            if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
-            setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
             playUrl(url, resolvedTrack);
             return { ok: true, message: `正在播放「${resolvedTrack.title}」`, track: resolvedTrack };
         }
 
-        if (!await loadAndPlay(track, canPlay) || canPlay?.() === false) {
-            return { ok: false, message: "歌曲已不可播放或播放已取消" };
-        }
-        setFloatDismissed(false);
-        setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
+        playTrack(track);
         return { ok: true, message: `正在播放「${track.title}」`, track };
-    }, [loadAndPlay, playUrl]);
+    }, [playTrack, playUrl]);
 
-    const playByQuery = useCallback(async (query: string, artist?: string, canPlay?: () => boolean): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
-        if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
+    const playByQuery = useCallback(async (query: string, artist?: string): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
         const found = await findPlayableMatch(query, artist);
-        if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
         if (!found) return { ok: false, message: "没有找到可播放的音乐" };
         const { result, playUrl: onlineUrl } = found;
         if (result.source === "local" && result.localTrack) {
-            return playResolvedTrack(result.localTrack, canPlay);
+            return playResolvedTrack(result.localTrack);
         }
         if (result.source === "netease" && result.neteaseResult && onlineUrl) {
             const r = result.neteaseResult;
-            const [detail, lyricData] = await Promise.all([
+            const [detail, lyrics] = await Promise.all([
                 getNeteaseSongDetail(r.id).catch(() => null),
-                getNeteaseLyricData(r.id).catch(() => ({ lyrics: "", tlyrics: "" })),
+                getNeteaseLyrics(r.id).catch(() => ""),
             ]);
             const track: MusicTrack = {
                 id: `netease_${r.id}`,
@@ -414,12 +433,10 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 artist: detail?.artists || r.artists,
                 duration: r.duration / 1000,
                 coverUrl: detail?.coverUrl || r.coverUrl,
-                lyrics: lyricData.lyrics,
-                tlyrics: lyricData.tlyrics,
+                lyrics,
                 liked: false,
                 addedAt: new Date().toISOString(),
             };
-            if (canPlay?.() === false) return { ok: false, message: "播放已取消" };
             setFloatDismissed(false);
             setQueueRaw(prev => prev.some(item => item.id === track.id) ? prev : [track, ...prev]);
             playUrl(onlineUrl, track);
@@ -456,6 +473,54 @@ export function MusicProvider({ children }: { children: ReactNode }) {
             queue: nextQueue.length > 0 ? nextQueue : cleanTracks,
         };
     }, [playResolvedTrack, queue]);
+
+    // Keep Android's native MediaSession in sync with the actual WebView player.
+    // Position updates are sent once per second, not on every audio timeupdate event.
+    const mediaPositionSecond = Math.floor(currentTime);
+    useEffect(() => {
+        if (!currentTrack) {
+            clearWebMusicSession();
+            writeNowPlaying(null);
+            return;
+        }
+        updateWebMusicSession({
+            title: currentTrack.title,
+            artist: currentTrack.artist,
+            album: currentTrack.album || "",
+            durationMs: duration * 1000,
+            positionMs: mediaPositionSecond * 1000,
+            playing: isPlaying,
+        });
+        writeNowPlaying({
+            id: currentTrack.id,
+            title: currentTrack.title,
+            artist: currentTrack.artist || "",
+            playing: isPlaying,
+            positionSec: mediaPositionSecond,
+            durationSec: Math.max(0, Math.round(duration)),
+            updatedAt: Date.now(),
+        });
+    }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, currentTrack?.album, isPlaying, duration, mediaPositionSecond]);
+
+    useEffect(() => {
+        const onNativeMediaControl = (event: Event) => {
+            const detail = (event as CustomEvent<{ action?: string; positionMs?: number }>).detail;
+            switch (detail?.action) {
+                case "play": resume(); break;
+                case "pause": pause(); break;
+                case "stop": stop(); break;
+                case "next": next(); break;
+                case "previous": prev(); break;
+                case "seek": seek(Math.max(0, Number(detail.positionMs) || 0) / 1000); break;
+                case "duck": if (audioRef.current) audioRef.current.volume = volume * 0.25; break;
+                case "unduck": if (audioRef.current) audioRef.current.volume = volume; break;
+            }
+        };
+        window.addEventListener("float-native-media-control", onNativeMediaControl);
+        return () => window.removeEventListener("float-native-media-control", onNativeMediaControl);
+    }, [resume, pause, stop, next, prev, seek, volume]);
+
+    useEffect(() => () => clearWebMusicSession(), []);
 
     useEffect(() => {
         registerMusicControlBridge({

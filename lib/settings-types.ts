@@ -1,5 +1,3 @@
-import type { FaceCrop } from "./face-crop";
-
 export type SettingItemMeta = {
     id: string;
     name: string;
@@ -25,18 +23,17 @@ export type WorldBookEntry = {
     insertion_order: number;
 };
 
-export type WorldBookConfig = SettingItemMeta & {
-    /** 仅用于世界书管理页收纳；不参与绑定、触发或提示词组装。 */
-    folderId?: string;
-    entries: WorldBookEntry[];
-};
-
 export type WorldBookFolder = {
     id: string;
     name: string;
-    order: number;
     createdAt: number;
     updatedAt: number;
+};
+
+export type WorldBookConfig = SettingItemMeta & {
+    /** 所属文件夹 ID。缺省（或引用了已不存在的文件夹）表示根目录，兼容旧数据。 */
+    folderId?: string;
+    entries: WorldBookEntry[];
 };
 
 // --- Preset ---
@@ -165,6 +162,8 @@ export type ApiConfig = {
     enableImageRecognition: boolean;
     enableImageGeneration: boolean;
     preventEmptyGenerateRambling?: boolean;
+    /** 「防胡言乱语」续写压制提示的自定义文本；留空用内置默认，可在 API 设置里改。 */
+    emptyGenerateContinuationPrompt?: string;
 };
 
 // --- VoiceApiConfig (migrated from voice-settings.tsx) ---
@@ -183,6 +182,18 @@ export type VoiceApiConfig = {
     speechSpeed?: number;
     /** Minimax voice_setting.pitch（半音，±12）。缺省保持旧行为（0，原声）。 */
     speechPitch?: number;
+    /** ElevenLabs voice_settings.stability (0-1). */
+    stability?: number;
+    /** ElevenLabs voice_settings.similarity_boost (0-1). */
+    similarityBoost?: number;
+    /** ElevenLabs voice_settings.style (0-1). */
+    style?: number;
+    /** ElevenLabs voice_settings.use_speaker_boost. */
+    speakerBoost?: boolean;
+    /** 输出格式：mp3 / wav / pcm16 等，按 provider 支持能力。 */
+    outputFormat?: string;
+    /** 风格/导演指令：MiMo user message、OpenAI instructions 等。 */
+    instructions?: string;
     customVoices?: { id: string; name: string; createdAt?: number }[];
     enableSTT: boolean;
     enableTTS: boolean;
@@ -235,9 +246,6 @@ export type NovelAiPreset = {
 export type NovelAiSettings = {
     apiKey: string;
     requestMode?: ImageGenerationRequestMode;
-    /** 关闭时使用 NovelAI 官方生图地址；开启时直接请求 customUrl。 */
-    customUrlEnabled?: boolean;
-    customUrl?: string;
     activePresetId: string;
     presets: NovelAiPreset[];
 };
@@ -253,6 +261,8 @@ export type ImageGenerationSettings = {
     size: string;
     quality: string;
     extraPrompt: string;
+    /** 身份参考图发送模式：多图（推荐）/ 拼图（兼容单图服务）/ 仅当前角色。 */
+    referenceImageMode?: "multi" | "collage" | "current";
     openaiPresets?: OpenAiImagePreset[];
     activeOpenAiPresetId?: string;
     // NovelAI 模式配置
@@ -268,25 +278,12 @@ export type ImageGenerationSettings = {
         enabled?: boolean;
         /** 开启时，仅自拍语义的图片使用参考图，默认开启。 */
         selfieOnly?: boolean;
-        /** 可独立调整宽高的脸部选区，兼容旧正方形数据。 */
-        faceCrop?: FaceCrop;
-        /** 该角色的服装、配饰与稳定特征锚点。 */
-        anchors?: Array<{
-            id: string;
-            name: string;
-            category: "accessory" | "clothing" | "feature" | "other";
-            description: string;
-            assetId?: string;
-            enabled: boolean;
-            updatedAt: number;
-        }>;
-    }>;
-    /** 用户身份专属参考图；按角色当前绑定的用户身份自动选择。 */
-    userReferences?: Record<string, {
-        assetId?: string;
-        updatedAt: number;
-        enabled?: boolean;
-        faceCrop?: FaceCrop;
+        /** 归一化的正方形脸部选区。 */
+        faceCrop?: {
+            x: number;
+            y: number;
+            size: number;
+        };
     }>;
     imageHosting: ImageHostingSettings;
 };
@@ -298,13 +295,13 @@ export type ContentAppId =
     | "chat" | "diary" | "music" | "reading"
     | "forum" | "cocreate" | "story" | "game" | "xiaohongshu" | "dwelling"
     | "checkphone" | "shopping" | "calendar" | "interview_magazine"
-    | "moments" | "group_chat" | "vn" | "facing" | "adventure";
+    | "moments" | "group_chat" | "vn" | "adventure" | "memo";
 
 export const CONTENT_APP_IDS: ContentAppId[] = [
     "chat", "diary", "music", "reading",
     "cocreate", "story", "game", "xiaohongshu", "dwelling",
     "checkphone", "shopping", "calendar", "interview_magazine",
-    "moments", "group_chat", "vn", "facing", "adventure"
+    "moments", "group_chat", "vn", "adventure", "memo"
 ];
 
 export const CONTENT_APP_LABELS: Record<ContentAppId, string> = {
@@ -325,8 +322,8 @@ export const CONTENT_APP_LABELS: Record<ContentAppId, string> = {
     moments: "朋友圈",
     group_chat: "群聊",
     vn: "漫卷",
-    facing: "面对面",
     adventure: "冒险",
+    memo: "备忘录",
 };
 
 // Binding slot — config selections for a given scope
@@ -351,8 +348,6 @@ export type CharacterBinding = {
 // Overall binding configuration
 export type BindingConfig = {
     globalDefaults: BindingSlot;
-    /** Include global world books alongside the effective local selection. Defaults to true. */
-    stackGlobalWorldBooks?: boolean;
     /** App-level defaults shared by every character; character app overrides still win. */
     appDefaults?: Partial<Record<string, BindingSlot>>;
     characterBindings: CharacterBinding[];
@@ -477,6 +472,8 @@ export type InternalCapabilityConfig = {
     id: string;
     name: string;
     description: string;
+    /** 用户手动改过描述；内置升级时不要覆盖。 */
+    descriptionCustomized?: boolean;
     enabled: boolean;
     mode: InternalCapabilityMode;
     createdAt: number;

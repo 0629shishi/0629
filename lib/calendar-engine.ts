@@ -1,5 +1,3 @@
-import {loadChatScope,resolveChatAccountUserIdentity} from "./chat-scope-storage";
-import {occasions,conflicts} from "./calendar-occasions";
 import type { Character } from "./character-types";
 import type { ApiConfig, PresetConfig, RegexConfig, WorldBookConfig } from "./settings-types";
 import type { UserIdentity } from "@/components/settings/user-identity";
@@ -61,15 +59,9 @@ function buildSyntheticUserCharacter(identity: UserIdentity | null): Character {
   };
 }
 
-function confirmedPlans(id:string,weekDates:string[]){
-  const scope={characterId:id,identityId:resolveChatAccountUserIdentity(loadChatScope().chatAccountId,id)?.id};
-  return occasions(scope).filter(o=>o.kind==="约定"&&weekDates.includes(o.date));
-}
-function buildCalendarTriggerInstruction(ownerName: string, weekDates: string[],id:string): string {
-  const plans=confirmedPlans(id,weekDates);
+function buildCalendarTriggerInstruction(ownerName: string, weekDates: string[]): string {
   return [
     `请为${ownerName}生成 ${weekDates[0]} 到 ${weekDates[6]} 这一周的日程安排。`,
-    ...(plans.length?["以下是已确认约定，必须预留时间，不能另排冲突事项。不要改期或重复创建约定。",...plans.map(o=>o.date+" "+o.title)]:[]),
     "请参考已有日程，生成这一周的完整日程安排。",
     "每行一条，格式：YYYY-MM-DD|周几|开始时间|结束时间|地点|emoji|事项。emoji 段填一个最贴合该事项的表情符号。",
     "作息时间不受限制（早起、夜跑、通宵都可以安排），但每一天最多 5 条日程，宁缺毋滥。",
@@ -250,7 +242,7 @@ export async function generateWeeklyCalendarSchedule(
   try {
     const resolved = await resolveCalendarAssemblerInput(ownerType, ownerId, weekStart);
     const weekDates = getWeekDates(weekStart);
-    const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates,ownerId);
+    const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates);
 
     const messages: LLMMessage[] = [
       ...resolved.llmMessages,
@@ -270,8 +262,7 @@ export async function generateWeeklyCalendarSchedule(
       { appId: "calendar", appTags: ["calendar"] },
     );
 
-    const plans=confirmedPlans(ownerId,weekDates);
-    const items = parseScheduleLines(rawText, weekStart).filter(item=>!plans.some(o=>conflicts(o,item)));
+    const items = parseScheduleLines(rawText, weekStart);
     if (items.length === 0) {
       restoreRemoved();
       return { success: false, error: "日历生成结果为空，或格式无法解析。" };
@@ -296,7 +287,7 @@ export async function previewCalendarPromptPayload(
   }
   const resolved = await resolveCalendarAssemblerInput(ownerType, ownerId, weekStart);
   const weekDates = getWeekDates(weekStart);
-  const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates,ownerId);
+  const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates);
 
   const messages: LLMMessage[] = [
     ...resolved.llmMessages,

@@ -188,17 +188,39 @@ export function kvGet(key: string): string | null {
     return null;
 }
 
+// ── Write: update cache + serialize IndexedDB writes per key ──
+// IndexedDB put() calls started concurrently can complete out of order. A stale
+// full-state snapshot could therefore win the disk race and reappear after reload.
+// Keep each key's durable writes in invocation order while allowing unrelated keys
+// to persist independently.
+const _writeQueues = new Map<string, Promise<void>>();
+
+function enqueueKvWrite(key: string, value: string): Promise<void> {
+    const previous = _writeQueues.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(async () => {
+        try {
+            await kvDb.entries.put({ key, value });
+            if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
+        } catch (err) {
+            // A newer value may have been queued while this write was in flight.
+            // Never let an older failed write overwrite its localStorage fallback.
+            if (_cache.get(key) === value) writeFallbackLocalStorage(key, value);
+            throw err;
+        }
+    });
+    _writeQueues.set(key, next);
+    void next.finally(() => {
+        if (_writeQueues.get(key) === next) _writeQueues.delete(key);
+    }).catch(() => {});
+    return next;
+}
+
 // ── Write: update cache + fire-and-forget to IDB ──
 export function kvSet(key: string, value: string): void {
     _cache.set(key, value);
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
-    kvDb.entries.put({ key, value }).then(() => {
-        if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
-    }).catch(err => {
-        writeFallbackLocalStorage(key, value);
-        if (!isAbortLikeError(err)) {
-            console.warn("[KvDB] put failed:", key, err);
-        }
+    void enqueueKvWrite(key, value).catch(err => {
+        if (!isAbortLikeError(err)) console.warn("[KvDB] put failed:", key, err);
     });
 }
 
@@ -206,13 +228,9 @@ export async function kvSetAsync(key: string, value: string): Promise<void> {
     _cache.set(key, value);
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
     try {
-        await kvDb.entries.put({ key, value });
-        if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
+        await enqueueKvWrite(key, value);
     } catch (err) {
-        writeFallbackLocalStorage(key, value);
-        if (!isAbortLikeError(err)) {
-            console.warn("[KvDB] put failed:", key, err);
-        }
+        if (!isAbortLikeError(err)) console.warn("[KvDB] put failed:", key, err);
         throw err;
     }
 }
@@ -236,49 +254,4 @@ export function kvKeysWithPrefix(prefix: string): string[] {
 
 export function kvEntries(): Array<{ key: string; value: string }> {
     return Array.from(_cache.entries()).map(([key, value]) => ({ key, value }));
-}
-
-// 后台手记调度需跨标签页检查已保存的内容和抢占任务。
-export async function kvReadPersisted(key: string): Promise<string | null> {
-    return (await kvDb.entries.get(key))?.value ?? null;
-}
-
-export async function kvDeletePersisted(key: string): Promise<void> {
-    await kvDb.entries.delete(key);
-    _cache.delete(key);
-    if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
-}
-
-export async function kvClaim(key: string): Promise<boolean> {
-    return kvDb.transaction("rw", kvDb.entries, async () => {
-        if (await kvDb.entries.get(key)) return false;
-        await kvDb.entries.add({ key, value: "1" });
-        return true;
-    });
-}
-
-export async function kvRemoveClaims(prefix: string): Promise<void> {
-    await kvDb.entries.where("key").startsWith(prefix).delete();
-}
-
-export async function kvUpdatePersisted(key: string, update: (value: string | null) => string): Promise<void> {
-    await kvDb.transaction("rw", kvDb.entries, async () => {
-        const current = await kvDb.entries.get(key);
-        const value = update(current?.value ?? _cache.get(key) ?? null);
-        await kvDb.entries.put({ key, value });
-        _cache.set(key, value);
-    });
-}
-
-export async function kvUpdatePersistedEntries(updates: Record<string, (value: string | null) => string>): Promise<void> {
-    const entries = await kvDb.transaction("rw", kvDb.entries, async () => {
-        const pending: Array<{ key: string; value: string }> = [];
-        for (const [key, update] of Object.entries(updates)) {
-            const current = await kvDb.entries.get(key);
-            pending.push({ key, value: update(current?.value ?? _cache.get(key) ?? null) });
-        }
-        await kvDb.entries.bulkPut(pending);
-        return pending;
-    });
-    for (const { key, value } of entries) _cache.set(key, value);
 }

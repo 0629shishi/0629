@@ -289,7 +289,7 @@ function resolveActionCharacterName(action: ActionTag, context: ActionContext): 
 async function dispatchMomentsPost(action: ActionTag, context: ActionContext): Promise<void> {
     // Re-wrap content in [朋友圈]...[/朋友圈] so parseMomentPostResponse can parse it
     const wrapped = `[朋友圈]${action.content}[/朋友圈]`;
-    const parsed = parseMomentPostResponse(wrapped, undefined, resolveActionCharacterName(action, context), loadMomentsConfig().imageMode === "legacy");
+    const parsed = parseMomentPostResponse(wrapped);
     if (!parsed) {
         console.warn("[ActionParser] Failed to parse moments post content");
         return;
@@ -316,8 +316,6 @@ async function dispatchMomentsPost(action: ActionTag, context: ActionContext): P
         content: parsed.content,
         photoDescription: parsed.photoDescription,
         photoUseReferenceImage: parsed.photoUseReferenceImage === true,
-        photoNoPeople: parsed.photoNoPeople,
-        photoUseUserReferenceImage: parsed.photoUseUserReferenceImage === true,
         photoGenerationStatus: parsed.photoDescription ? "pending" : undefined,
         visibility,
     });
@@ -327,7 +325,7 @@ async function dispatchMomentsPost(action: ActionTag, context: ActionContext): P
     }
 
     if (parsed.photoDescription) {
-        attachMomentPhotoInBackground(post.id, parsed.photoDescription, context.characterId, parsed.photoUseReferenceImage === true, parsed.photoUseUserReferenceImage === true, context.signal);
+        attachMomentPhotoInBackground(post.id, parsed.photoDescription, context.characterId, parsed.photoUseReferenceImage === true, context.signal);
     }
 
     console.log(`[ActionParser] Created moments post from ${context.sourceEngine} engine`);

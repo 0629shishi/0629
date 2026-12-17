@@ -1,7 +1,7 @@
 // lib/music-service.ts — Unified music search service (local + Netease Cloud Music API)
 
 import { loadAllTracks, type MusicTrack } from "./music-storage";
-import { kvGet, kvSet, kvRemove, kvKeysWithPrefix, registerKvMigration } from "./kv-db";
+import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
 import {
     DEFAULT_NETEASE_API_BASE,
     isDefaultNeteaseApiBase,
@@ -18,7 +18,6 @@ export type MusicApiConfig = {
 
 const MUSIC_API_KEY = "ai_phone_music_api_v1";
 const NETEASE_COOKIE_KEY = "ai_phone_netease_cookie_v1";
-const NETEASE_USER_KEY = "ai_phone_netease_user_v1";
 const MUSIC_API_CONFIG_VERSION = 2;
 const NETEASE_REAL_IP = process.env.NEXT_PUBLIC_NETEASE_REAL_IP || "116.25.146.177";
 
@@ -73,24 +72,6 @@ export function clearNeteaseCookie(): void {
     try { kvRemove(NETEASE_COOKIE_KEY); } catch { /* ignore */ }
 }
 
-export type NeteaseUserInfo = { nickname: string; uid?: number };
-
-export function saveNeteaseUser(user: NeteaseUserInfo): void {
-    try { kvSet(NETEASE_USER_KEY, JSON.stringify(user)); } catch { /* ignore */ }
-}
-
-export function loadNeteaseUser(): NeteaseUserInfo | null {
-    if (typeof window === "undefined") return null;
-    try {
-        const raw = kvGet(NETEASE_USER_KEY);
-        return raw ? JSON.parse(raw) : null;
-    } catch { return null; }
-}
-
-export function clearNeteaseUser(): void {
-    try { kvRemove(NETEASE_USER_KEY); } catch { /* ignore */ }
-}
-
 /** Append saved cookie and mainland realIP to a Netease API URL as query parameters. */
 function withNeteaseParams(url: string): string {
     const cookie = loadNeteaseCookie();
@@ -98,13 +79,11 @@ function withNeteaseParams(url: string): string {
         const parsed = new URL(url);
         if (!parsed.searchParams.has("realIP")) parsed.searchParams.set("realIP", NETEASE_REAL_IP);
         if (cookie && !parsed.searchParams.has("cookie")) parsed.searchParams.set("cookie", cookie);
-        if (!parsed.searchParams.has("timestamp")) parsed.searchParams.set("timestamp", String(Date.now()));
         return parsed.toString();
     } catch {
         const params: string[] = [];
         if (!/[?&]realIP=/.test(url)) params.push(`realIP=${encodeURIComponent(NETEASE_REAL_IP)}`);
         if (cookie && !/[?&]cookie=/.test(url)) params.push(`cookie=${encodeURIComponent(cookie)}`);
-        if (!/[?&]timestamp=/.test(url)) params.push(`timestamp=${Date.now()}`);
         if (params.length === 0) return url;
         return `${url}${url.includes("?") ? "&" : "?"}${params.join("&")}`;
     }
@@ -189,11 +168,11 @@ export type NeteaseToplist = NeteasePlaylist & {
     tracks?: Array<{ first: string; second: string }>;
 };
 
-function mapSongToSearchResult(s: any): NeteaseSearchResult {
+function mapSongToSearchResult(s: NeteaseApiRecord): NeteaseSearchResult {
     return {
-        id: s.id,
+        id: s.id ?? 0,
         name: s.name || "",
-        artists: (s.ar || s.artists || []).map((a: any) => a.name).filter(Boolean).join("/"),
+        artists: (s.ar || s.artists || []).map((a: NeteaseApiArtist) => a.name).filter(Boolean).join("/"),
         album: s.al?.name || s.album?.name || "",
         duration: s.dt || s.duration || 0,
         coverUrl: secureHttpUrl(s.al?.picUrl || s.album?.picUrl),
@@ -207,6 +186,71 @@ function secureHttpUrl(url: string | undefined): string | undefined;
 function secureHttpUrl(url: string | undefined): string | undefined {
     return typeof url === "string" ? url.replace(/^http:\/\//, "https://") : url;
 }
+
+type NeteaseApiArtist = {
+    id?: number;
+    name?: string;
+    nickname?: string;
+    avatarUrl?: string;
+    picUrl?: string;
+};
+
+type NeteaseApiAlbumInfo = { name?: string; picUrl?: string };
+type NeteaseApiTrack = { first?: string; second?: string };
+type NeteaseApiPicture = { originUrl?: string; pcSquareUrl?: string; squareUrl?: string };
+
+type NeteaseApiRecord = {
+    [key: string]: unknown;
+    id?: number;
+    name?: string;
+    ar?: NeteaseApiArtist[];
+    artists?: NeteaseApiArtist[];
+    al?: NeteaseApiAlbumInfo;
+    album?: NeteaseApiAlbumInfo;
+    dt?: number;
+    duration?: number;
+    picUrl?: string;
+    coverImgUrl?: string;
+    coverUrl?: string;
+    trackCount?: number;
+    creator?: NeteaseApiArtist;
+    subscribed?: boolean;
+    playCount?: number;
+    playcount?: number;
+    specialType?: number;
+    searchWord?: string;
+    keyword?: string;
+    score?: number;
+    content?: string;
+    iconType?: number;
+    tracks?: NeteaseApiTrack[];
+    updateFrequency?: string;
+    description?: string;
+    tags?: string[];
+    subscribedCount?: number;
+    commentCount?: number;
+    shareCount?: number;
+    commentId?: number;
+    user?: NeteaseApiArtist;
+    likedCount?: number;
+    time?: number;
+    ipLocation?: { location?: string };
+    replyCount?: number;
+    publishTime?: number;
+    dj?: NeteaseApiArtist;
+    programCount?: number;
+    lastProgramName?: string;
+    mainSong?: { id?: number; duration?: number };
+    createTime?: number;
+    listenerCount?: number;
+    size?: number;
+    eventTime?: number;
+    json?: string;
+    pics?: NeteaseApiPicture[];
+    song?: NeteaseApiRecord;
+    songInfo?: NeteaseApiRecord;
+    data?: NeteaseApiRecord;
+};
 
 // ── API Calls ──
 
@@ -247,7 +291,7 @@ export type NeteasePlayInfo = {
 };
 
 /** Get playable URL for a Netease song, with a concrete failure reason. */
-export async function getNeteasePlayInfo(songId: number, _songMeta?: { title?: string; artist?: string }): Promise<NeteasePlayInfo> {
+export async function getNeteasePlayInfo(songId: number): Promise<NeteasePlayInfo> {
     const base = neteaseBase();
     if (!base) return { url: null, trial: false, reason: "音乐 API 未配置" };
     try {
@@ -287,26 +331,17 @@ export async function getNeteasePlayUrl(songId: number): Promise<string | null> 
     return info.url;
 }
 
-export type NeteaseLyricData = {
-    lyrics: string;
-    tlyrics: string;
-};
-
-/** Get both original and translated lyrics for a Netease song */
-export async function getNeteaseLyricData(songId: number): Promise<NeteaseLyricData> {
-    const base = neteaseBase();
-    if (!base) return {lyrics: "", tlyrics: ""};
-    try {
-        const response = await fetch(withNeteaseParams(`${base}/lyric?id=${songId}`));
-        const data = await response.json();
-        return {lyrics: typeof data?.lrc?.lyric === "string" ? data.lrc.lyric : "", tlyrics: typeof data?.tlyric?.lyric === "string" ? data.tlyric.lyric : ""};
-    } catch { return {lyrics: "", tlyrics: ""}; }
-}
-
 /** Get lyrics for a Netease song */
 export async function getNeteaseLyrics(songId: number): Promise<string> {
-    const data = await getNeteaseLyricData(songId);
-    return data.lyrics;
+    const base = neteaseBase();
+    if (!base) return "";
+    try {
+        const resp = await fetch(withNeteaseParams(`${base}/lyric?id=${songId}`));
+        const data = await resp.json();
+        return data?.lrc?.lyric || "";
+    } catch {
+        return "";
+    }
 }
 
 /** Get song detail (cover, artist ids, etc.) */
@@ -321,8 +356,8 @@ export async function getNeteaseSongDetail(songId: number): Promise<{ coverUrl?:
         return {
             coverUrl: secureHttpUrl(song.al?.picUrl),
             name: song.name,
-            artists: (song.ar || []).map((a: any) => a.name).join("/"),
-            artistList: (song.ar || []).filter((a: any) => a?.id && a?.name).map((a: any) => ({ id: a.id, name: a.name })),
+            artists: (song.ar || []).map((a: NeteaseApiRecord) => a.name).join("/"),
+            artistList: (song.ar || []).filter((a: NeteaseApiRecord) => a?.id && a?.name).map((a: NeteaseApiArtist) => ({ id: a.id, name: a.name })),
             album: song.al?.name || "",
         };
     } catch {
@@ -354,46 +389,24 @@ export async function getQrImage(baseUrl: string, key: string): Promise<string |
 export async function checkQrStatus(baseUrl: string, key: string): Promise<{ code: number; message: string; nickname?: string; cookie?: string }> {
     try {
         const url = resolveNeteaseRequestBase(baseUrl);
-        // 关键修复：增加 noCookie=true 强制让云端 API 在 JSON 响应体返回 cookie，避免被反向代理拦截
-        const resp = await fetch(withNeteaseParams(`${url}/login/qr/check?key=${key}&noCookie=true&timestamp=${Date.now()}`));
+        const resp = await fetch(withNeteaseParams(`${url}/login/qr/check?key=${key}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        const nickname = data?.profile?.nickname || data?.data?.profile?.nickname || data?.nickname;
-        const cookie = data?.cookie || data?.data?.cookie;
-        return { code: data?.code || 0, message: data?.message || "", nickname, cookie };
+        return { code: data?.code || 0, message: data?.message || "", nickname: data?.profile?.nickname, cookie: data?.cookie };
     } catch (e) {
         return { code: 0, message: e instanceof Error ? e.message : "检查失败" };
     }
 }
 
 /** Check current login status */
-export async function checkLoginStatus(baseUrl: string): Promise<{ loggedIn: boolean; nickname?: string; uid?: number }> {
-    const cookie = loadNeteaseCookie();
-    if (!cookie) return { loggedIn: false };
+export async function checkLoginStatus(baseUrl: string): Promise<{ loggedIn: boolean; nickname?: string }> {
     try {
         const url = resolveNeteaseRequestBase(baseUrl);
         const resp = await fetch(withNeteaseParams(`${url}/login/status?timestamp=${Date.now()}`));
         const data = await resp.json();
-        // 兼容官方库各种版本的 profile / account 返回结构
-        const profile = data?.data?.profile || data?.profile || data?.data?.account || data?.account;
-        if (profile) {
-            const nickname = profile.nickname || profile.userName || "网易云用户";
-            const uid = profile.userId || profile.id;
-            saveNeteaseUser({ nickname, uid });
-            return { loggedIn: true, nickname, uid };
-        }
-        // 如果本地已存有有效 Cookie，但接口偶发网络异常，优先相信本地持久化资料
-        const cached = loadNeteaseUser();
-        if (cached?.nickname) {
-            return { loggedIn: true, nickname: cached.nickname, uid: cached.uid };
-        }
-        return { loggedIn: true, nickname: "网易云已登录" };
-    } catch {
-        const cached = loadNeteaseUser();
-        if (cached?.nickname) {
-            return { loggedIn: true, nickname: cached.nickname, uid: cached.uid };
-        }
-        return { loggedIn: !!cookie, nickname: cookie ? "已授权用户" : undefined };
-    }
+        const profile = data?.data?.profile;
+        if (profile?.nickname) return { loggedIn: true, nickname: profile.nickname };
+        return { loggedIn: false };
+    } catch { return { loggedIn: false }; }
 }
 
 // ── User Playlists ──
@@ -411,19 +424,12 @@ export type NeteasePlaylist = {
 
 /** Get current logged-in user's uid */
 async function getLoginUid(): Promise<number | null> {
-    const cached = loadNeteaseUser();
-    if (cached?.uid) return cached.uid;
     const base = neteaseBase();
     if (!base) return null;
     try {
         const resp = await fetch(withNeteaseParams(`${base}/login/status?timestamp=${Date.now()}`));
         const data = await resp.json();
-        const profile = data?.data?.profile || data?.profile || data?.data?.account || data?.account;
-        const uid = profile?.userId || profile?.id || null;
-        if (uid && profile?.nickname) {
-            saveNeteaseUser({ nickname: profile.nickname, uid });
-        }
-        return uid;
+        return data?.data?.profile?.userId || null;
     } catch { return null; }
 }
 
@@ -436,7 +442,7 @@ export async function getUserPlaylists(): Promise<NeteasePlaylist[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/user/playlist?uid=${uid}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.playlist || []).map((p: any) => ({
+        return (data?.playlist || []).map((p: NeteaseApiRecord) => ({
             id: p.id,
             name: p.name,
             coverUrl: secureHttpUrl(p.coverImgUrl),
@@ -488,7 +494,7 @@ export async function getPersonalizedPlaylists(limit = 12): Promise<NeteasePlayl
     try {
         const resp = await fetch(withNeteaseParams(`${base}/personalized?limit=${limit}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.result || []).map((p: any) => ({
+        return (data?.result || []).map((p: NeteaseApiRecord) => ({
             id: p.id,
             name: p.name,
             coverUrl: secureHttpUrl(p.picUrl || p.coverImgUrl),
@@ -505,7 +511,7 @@ export async function getRecommendResource(): Promise<NeteasePlaylist[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/recommend/resource?timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.recommend || []).map((p: any) => ({
+        return (data?.recommend || []).map((p: NeteaseApiRecord) => ({
             id: p.id,
             name: p.name,
             coverUrl: secureHttpUrl(p.picUrl || p.coverImgUrl),
@@ -522,7 +528,7 @@ export async function getHotSearchDetail(): Promise<NeteaseHotSearch[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/search/hot/detail?timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.data || []).map((item: any) => ({
+        return (data?.data || []).map((item: NeteaseApiRecord) => ({
             keyword: item.searchWord || item.keyword || "",
             score: item.score,
             content: item.content,
@@ -537,14 +543,14 @@ export async function getToplists(): Promise<NeteaseToplist[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/toplist/detail?timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.list || []).map((p: any) => ({
+        return (data?.list || []).map((p: NeteaseApiRecord) => ({
             id: p.id,
             name: p.name,
             coverUrl: secureHttpUrl(p.coverImgUrl),
             trackCount: p.trackCount || p.tracks?.length || 0,
             creator: "",
             updateFrequency: p.updateFrequency,
-            tracks: Array.isArray(p.tracks) ? p.tracks.slice(0, 3).map((t: any) => ({
+            tracks: Array.isArray(p.tracks) ? p.tracks.slice(0, 3).map((t: NeteaseApiTrack) => ({
                 first: t.first || "",
                 second: t.second || "",
             })) : [],
@@ -577,9 +583,9 @@ export async function getPlaylistDetail(playlistId: number): Promise<NeteasePlay
     } catch { return null; }
 }
 
-function mapComment(c: any): NeteaseComment {
+function mapComment(c: NeteaseApiRecord): NeteaseComment {
     return {
-        id: c.commentId,
+        id: c.commentId ?? c.id ?? 0,
         userName: c.user?.nickname || "网易云用户",
         avatarUrl: secureHttpUrl(c.user?.avatarUrl),
         content: c.content || "",
@@ -607,7 +613,7 @@ export async function getSongCommentPage(songId: number, offset = 0, limit = 20,
         const endpoint = resType === 2 ? "comment/playlist" : "comment/music";
         const resp = await fetch(withNeteaseParams(`${base}/${endpoint}?id=${songId}&limit=${limit}&offset=${offset}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        const mapList = (list: any) => (Array.isArray(list) ? list.map(mapComment).filter((c: NeteaseComment) => c.content) : []);
+        const mapList = (list: unknown) => (Array.isArray(list) ? list.map((comment: NeteaseApiRecord) => mapComment(comment)).filter(comment => comment.content) : []);
         return {
             hotComments: offset === 0 ? mapList(data?.hotComments) : [],
             comments: mapList(data?.comments),
@@ -701,7 +707,7 @@ export async function getArtistAlbums(artistId: number, limit = 20): Promise<Net
     try {
         const resp = await fetch(withNeteaseParams(`${base}/artist/album?id=${artistId}&limit=${limit}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.hotAlbums || []).map((a: any) => ({
+        return (data?.hotAlbums || []).map((a: NeteaseApiRecord) => ({
             id: a.id,
             name: a.name || "",
             coverUrl: secureHttpUrl(a.picUrl),
@@ -754,7 +760,7 @@ export async function getUserRecordWithCounts(type: 0 | 1 = 1): Promise<NeteaseP
         const records = data?.weekData || data?.allData || [];
         if (!Array.isArray(records)) return [];
         return records
-            .map((r: any) => ({ song: mapSongToSearchResult(r.song), playCount: r.playCount || 0 }))
+            .map((r: NeteaseApiRecord) => ({ song: mapSongToSearchResult(r.song || {}), playCount: r.playCount || 0 }))
             .filter((r: NeteasePlayRecord) => r.song.id);
     } catch { return []; }
 }
@@ -918,8 +924,8 @@ export async function findPlayableMatch(title: string, _artist?: string): Promis
     // Try netease results one by one until we find a playable URL
     const neteaseResults = results.filter(r => r.source === "netease" && r.neteaseResult);
     for (const r of neteaseResults.slice(0, 5)) {
-        const info = await getNeteasePlayInfo(r.neteaseResult!.id, { title: r.neteaseResult!.name, artist: r.neteaseResult!.artists });
-        if (info.url) return { result: r, playUrl: info.url };
+        const url = await getNeteasePlayUrl(r.neteaseResult!.id);
+        if (url) return { result: r, playUrl: url };
     }
 
     return null;
@@ -944,7 +950,7 @@ export async function getDjSublist(): Promise<NeteaseDjRadio[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/dj/sublist?timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.djRadios || []).map((r: any) => ({
+        return (data?.djRadios || []).map((r: NeteaseApiRecord) => ({
             id: r.id,
             name: r.name || "",
             picUrl: secureHttpUrl(r.picUrl),
@@ -972,7 +978,7 @@ export async function getDjPrograms(radioId: number, limit = 50): Promise<Neteas
     try {
         const resp = await fetch(withNeteaseParams(`${base}/dj/program?rid=${radioId}&limit=${limit}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.programs || []).map((p: any) => ({
+        return (data?.programs || []).map((p: NeteaseApiRecord) => ({
             id: p.id,
             name: p.name || "",
             mainSongId: p.mainSong?.id || 0,
@@ -999,11 +1005,11 @@ export async function getAlbumSublist(): Promise<NeteaseAlbumSub[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/album/sublist?timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.data || []).map((a: any) => ({
+        return (data?.data || []).map((a: NeteaseApiRecord) => ({
             id: a.id,
             name: a.name || "",
             picUrl: secureHttpUrl(a.picUrl),
-            artist: (a.artists || []).map((x: any) => x.name).filter(Boolean).join("/"),
+            artist: (a.artists || []).map((x: NeteaseApiArtist) => x.name).filter(Boolean).join("/"),
             size: a.size,
         }));
     } catch { return []; }
@@ -1037,15 +1043,15 @@ export async function getUserEvents(limit = 30): Promise<NeteaseUserEvent[]> {
     try {
         const resp = await fetch(withNeteaseParams(`${base}/user/event?uid=${uid}&limit=${limit}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.events || []).map((ev: any) => {
-            let payload: any = {};
+        return (data?.events || []).map((ev: NeteaseApiRecord) => {
+            let payload: NeteaseApiRecord = {};
             try { payload = JSON.parse(ev.json || "{}"); } catch { /* 保底空载荷 */ }
             const song = payload?.song ? mapSongToSearchResult(payload.song) : null;
             return {
                 id: ev.id,
                 time: ev.eventTime,
-                text: payload?.msg || "",
-                pics: (ev.pics || []).map((p: any) => secureHttpUrl(p.originUrl || p.pcSquareUrl || p.squareUrl)).filter(Boolean),
+                text: typeof payload.msg === "string" ? payload.msg : "",
+                pics: (ev.pics || []).map((p: NeteaseApiPicture) => secureHttpUrl(p.originUrl || p.pcSquareUrl || p.squareUrl)).filter(Boolean),
                 song: song && song.id ? song : null,
             };
         }).filter((ev: NeteaseUserEvent) => ev.text || ev.pics.length > 0 || ev.song);
@@ -1059,7 +1065,7 @@ export async function getRecentSongs(limit = 100): Promise<NeteaseSearchResult[]
     try {
         const resp = await fetch(withNeteaseParams(`${base}/record/recent/song?limit=${limit}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.data?.list || []).map((item: any) => mapSongToSearchResult(item.data || {})).filter((s: NeteaseSearchResult) => s.id);
+        return (data?.data?.list || []).map((item: NeteaseApiRecord) => mapSongToSearchResult(item.data || {})).filter((s: NeteaseSearchResult) => s.id);
     } catch { return []; }
 }
 
@@ -1070,6 +1076,6 @@ export async function getIntelligenceList(seedSongId: number, likePlaylistId: nu
     try {
         const resp = await fetch(withNeteaseParams(`${base}/playmode/intelligence/list?id=${seedSongId}&pid=${likePlaylistId}&timestamp=${Date.now()}`));
         const data = await resp.json();
-        return (data?.data || []).map((item: any) => mapSongToSearchResult(item.songInfo || {})).filter((s: NeteaseSearchResult) => s.id);
+        return (data?.data || []).map((item: NeteaseApiRecord) => mapSongToSearchResult(item.songInfo || {})).filter((s: NeteaseSearchResult) => s.id);
     } catch { return []; }
 }

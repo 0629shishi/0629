@@ -12,16 +12,10 @@ export type VoiceApiConfigResolved = VoiceApiConfig;
 export function resolveVoiceConfig(characterId: string, appId?: ContentAppId): VoiceApiConfig | null {
     const bindings = loadBindingConfig();
     const slot = resolveBinding(bindings, characterId, appId ?? "chat");
-    const configs = loadVoiceConfigs();
-    if (slot.voiceConfigId) {
-        const bound = configs.find(c => c.id === slot.voiceConfigId);
-        return bound?.enableTTS === false ? null : bound || null;
-    }
+    if (!slot.voiceConfigId) return null;
 
-    // 只有一个启用的方案时自动兜底，避免“设置页试听成功、聊天却提示未绑定”。
-    // 多个方案仍要求用户显式绑定，防止角色误用其他人的音色。
-    const enabledConfigs = configs.filter(config => config.enableTTS !== false);
-    return enabledConfigs.length === 1 ? enabledConfigs[0] : null;
+    const configs = loadVoiceConfigs();
+    return configs.find(c => c.id === slot.voiceConfigId) || null;
 }
 
 /**
@@ -31,7 +25,6 @@ export function resolveVoiceConfig(characterId: string, appId?: ContentAppId): V
  * Supported providers:
  * - Minimax: REST API → hex-encoded mp3
  * - OpenAI: REST API → binary audio blob
- * - FishAudio / ElevenLabs: proxied REST API → binary audio blob
  */
 export async function synthesizeSpeech(
     text: string,
@@ -50,34 +43,19 @@ export async function synthesizeSpeech(
         return synthesizeOpenAI(text, voiceConfig);
     }
 
-    if (provider === "FishAudio" || provider === "ElevenLabs") {
-        return synthesizeExternalVoice(text, voiceConfig);
+    if (provider === "ElevenLabs") {
+        return synthesizeElevenLabs(text, voiceConfig);
+    }
+
+    if (provider === "FishAudio") {
+        return synthesizeFishAudio(text, voiceConfig);
+    }
+
+    if (provider === "MiMo") {
+        return synthesizeMiMo(text, voiceConfig);
     }
 
     return null;
-}
-
-async function synthesizeExternalVoice(text: string, config: VoiceApiConfig): Promise<Blob | null> {
-    if (!config.apiKey) throw new Error(`${config.provider} API Key 未配置`);
-    if (!config.defaultVoice.trim()) throw new Error(`${config.provider} Voice ID 未配置`);
-    const response = await fetchWithTimeout("/api/voice/synthesize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            provider: config.provider,
-            apiKey: config.apiKey,
-            text,
-            voiceId: config.defaultVoice,
-            model: config.model,
-            speechSpeed: config.speechSpeed,
-        }),
-    });
-    if (!response.ok) {
-        const data = await response.json().catch(() => ({})) as { message?: string; error?: string };
-        throw new Error(data.message || data.error || `${config.provider} API 请求失败 (${response.status})`);
-    }
-    const blob = await response.blob();
-    return new Blob([await blob.arrayBuffer()], { type: response.headers.get("content-type") || "audio/mpeg" });
 }
 
 // A stalled TTS request (TCP connected but no response — cold start, rate-limit
@@ -211,6 +189,92 @@ async function synthesizeOpenAI(text: string, config: VoiceApiConfig): Promise<B
     return new Blob([await blob.arrayBuffer()], { type: "audio/mpeg" });
 }
 
+// ── ElevenLabs TTS ──────────────────────────────────
+async function synthesizeElevenLabs(text: string, config: VoiceApiConfig): Promise<Blob | null> {
+    if (!config.apiKey) throw new Error("ElevenLabs API Key 未配置");
+    const baseUrl = (config.baseUrl || "https://api.elevenlabs.io").replace(/\/$/, "");
+    const voiceId = (config.defaultVoice || "21m00Tcm4TlvDq8ikWAM").trim();
+    const modelId = config.model || "eleven_multilingual_v2";
+    const body: Record<string, unknown> = {
+        text,
+        model_id: modelId,
+        voice_settings: {
+            stability: typeof config.stability === "number" ? config.stability : 0.5,
+            similarity_boost: typeof config.similarityBoost === "number" ? config.similarityBoost : 0.75,
+            style: typeof config.style === "number" ? config.style : 0,
+            use_speaker_boost: config.speakerBoost !== false,
+        },
+    };
+    if (typeof config.speechSpeed === "number" && Number.isFinite(config.speechSpeed)) body.speed = config.speechSpeed;
+    const response = await fetchWithTimeout(`${baseUrl}/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
+        method: "POST",
+        headers: { "xi-api-key": config.apiKey, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new Error(`ElevenLabs TTS 请求失败 (${response.status}): ${errText.slice(0, 200)}`);
+    }
+    return new Blob([await response.arrayBuffer()], { type: "audio/mpeg" });
+}
+
+// ── Fish Audio TTS ──────────────────────────────────
+async function synthesizeFishAudio(text: string, config: VoiceApiConfig): Promise<Blob | null> {
+    if (!config.apiKey) throw new Error("Fish Audio API Key 未配置");
+    // 浏览器直连 Fish 会撞 CORS；走本站同源代理，目标域名固定在 route 内。
+    const response = await fetchWithTimeout("/api/voice/fish-audio-tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            apiKey: config.apiKey,
+            text,
+            format: config.outputFormat || "mp3",
+            voiceId: config.defaultVoice || "",
+            model: config.model || "s2.1-pro",
+            ...(typeof config.speechSpeed === "number" ? { speed: config.speechSpeed } : {}),
+        }),
+    });
+    if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(`Fish Audio TTS 请求失败 (${response.status}): ${String(err.message || err.error || "").slice(0, 200)}`);
+    }
+    return new Blob([await response.arrayBuffer()], { type: "audio/mpeg" });
+}
+
+// ── Xiaomi MiMo TTS (Chat Completions compatible) ─────
+async function synthesizeMiMo(text: string, config: VoiceApiConfig): Promise<Blob | null> {
+    if (!config.apiKey) throw new Error("MiMo API Key 未配置");
+    const baseUrl = (config.baseUrl || "https://api.xiaomimimo.com/v1").replace(/\/$/, "");
+    const format = config.outputFormat || "wav";
+    const response = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "api-key": config.apiKey, Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+            model: config.model || "mimo-v2.5-tts",
+            messages: [
+                { role: "user", content: config.instructions || "自然、贴合角色，语速适中" },
+                { role: "assistant", content: text },
+            ],
+            audio: { voice: config.defaultVoice || "冰糖", format },
+        }),
+    });
+    if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new Error(`MiMo TTS 请求失败 (${response.status}): ${errText.slice(0, 200)}`);
+    }
+    const data = await response.json().catch(() => ({}));
+    const raw = data.choices?.[0]?.message?.audio?.data;
+    if (typeof raw !== "string" || !raw) throw new Error("MiMo 没有返回音频数据");
+    return base64ToBlob(raw, format === "mp3" ? "audio/mpeg" : "audio/wav");
+}
+
+function base64ToBlob(raw: string, contentType: string): Blob {
+    const binary = atob(raw);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: contentType });
+}
+
 // ── iOS audio playback that coexists with speech recognition ──────────
 // On iOS Safari, playing TTS through an <audio> element keeps the system audio
 // session in "playback" mode, which steals the mic from webkitSpeechRecognition
@@ -219,6 +283,8 @@ async function synthesizeOpenAI(text: string, config: VoiceApiConfig): Promise<B
 // AudioContext and explicitly suspend() it after each clip so iOS hands the
 // audio session back to the microphone. A shared <audio> element is kept as a
 // fallback for browsers without AudioContext.
+
+type AudioContextWindow = typeof globalThis & { webkitAudioContext?: typeof AudioContext };
 
 let _audioCtx: AudioContext | null = null;
 let _sharedAudio: HTMLAudioElement | null = null;
@@ -257,6 +323,34 @@ export function setTtsVolume(volume: number): void {
 // 上下文永久 resume，页面从第一次点击起就一直持有系统音频会话；叠加通话退出
 // 后识别泄漏，整页音频会被钉在"通话模式"（语音条/试听音量巨大且音量键失灵）。
 let _callAudioSessionActive = false;
+let _callAudioFocusUsers = 0;
+
+type CallAudioFocusBridge = {
+    requestCallAudioFocus?: () => boolean;
+    abandonCallAudioFocus?: () => boolean;
+};
+
+/** 仅在通话 TTS 真正播放时借用原生临时焦点；普通网页/旧版 APK 自动降级。 */
+function acquireCallAudioFocus(): boolean {
+    if (!_callAudioSessionActive || typeof window === "undefined") return false;
+    const bridge = (window as unknown as { AndroidShell?: CallAudioFocusBridge }).AndroidShell;
+    if (!bridge?.requestCallAudioFocus || !bridge.abandonCallAudioFocus) return false;
+    if (_callAudioFocusUsers === 0) {
+        try {
+            if (bridge.requestCallAudioFocus() !== true) return false;
+        } catch { return false; }
+    }
+    _callAudioFocusUsers += 1;
+    return true;
+}
+
+function releaseCallAudioFocus(held: boolean): void {
+    if (!held) return;
+    _callAudioFocusUsers = Math.max(0, _callAudioFocusUsers - 1);
+    if (_callAudioFocusUsers !== 0 || typeof window === "undefined") return;
+    const bridge = (window as unknown as { AndroidShell?: CallAudioFocusBridge }).AndroidShell;
+    try { bridge?.abandonCallAudioFocus?.(); } catch { /* 原生壳退出/旧版本时忽略 */ }
+}
 
 /** 通话界面挂载时置 true、卸载/挂断时置 false（false 时立即挂起空闲的上下文）。 */
 export function setCallAudioSessionActive(active: boolean): void {
@@ -268,7 +362,8 @@ export function setCallAudioSessionActive(active: boolean): void {
 
 function getAudioContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
-    const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+    const audioWindow = window as unknown as AudioContextWindow;
+    const Ctor = audioWindow.AudioContext || audioWindow.webkitAudioContext;
     if (!Ctor) return null;
     if (!_audioCtx) {
         // 不要钉 sampleRate:部分 iOS 版本上非硬件采样率的 ctx 会"时钟照走、
@@ -390,6 +485,7 @@ export function playAudioBlobViaMediaElement(blob: Blob): { promise: Promise<voi
 }
 
 function playAudioBlobElement(blob: Blob): { promise: Promise<void>; abort: () => void } {
+    const callAudioFocusHeld = acquireCallAudioFocus();
     const url = URL.createObjectURL(blob);
     const audio = getSharedAudio();
     audio.muted = false;
@@ -398,19 +494,42 @@ function playAudioBlobElement(blob: Blob): { promise: Promise<void>; abort: () =
 
     let settled = false;
     let resolveFn: () => void = () => {};
+    let guardTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearGuard = () => {
+        if (guardTimer !== null) { clearTimeout(guardTimer); guardTimer = null; }
+    };
     const finalize = () => {
         if (settled) return;
         settled = true;
+        clearGuard();
         audio.onended = null;
         audio.onerror = null;
+        audio.onpause = null;
+        audio.onloadedmetadata = null;
         URL.revokeObjectURL(url);
         try { audio.pause(); audio.removeAttribute("src"); audio.load(); } catch {}
+        releaseCallAudioFocus(callAudioFocusHeld);
         resolveFn();
+    };
+    // 播放被别的 App（如后台刷视频）抢走音频焦点时，浏览器只会发一个 pause，
+    // ended 永远不会来——await promise 就此挂死，调用方状态机卡在「对方正在说话」，
+    // 排队的消息再也等不到 IDLE。把这种「非我们主动的暂停」当作播放结束。
+    const onPause = () => { if (!settled) finalize(); };
+    // 兜底闸门：万一连 pause 都不发（play() 悬着、缓冲卡死），也要让 promise 落定。
+    // 音频时长已知就按它放宽，未知给一个固定上限。
+    const armGuard = () => {
+        clearGuard();
+        const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        const capMs = duration > 0 ? (duration * 2 + 15) * 1000 : 180_000;
+        guardTimer = setTimeout(() => { if (!settled) finalize(); }, capMs);
     };
     const promise = new Promise<void>((resolve) => {
         resolveFn = resolve;
         audio.onended = finalize;
         audio.onerror = finalize;
+        audio.onpause = onPause;
+        audio.onloadedmetadata = armGuard;
+        armGuard();
         audio.play().catch(() => {
             finalize();
         });
