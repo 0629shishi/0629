@@ -1,13 +1,19 @@
+import { recallCalendar } from "./memory-calendar";
+import { isNativeMemorySourceDeleted } from "./memory-source-deletions";
+import { loadNoteReactionMemoryEntries, noteReactionMemoryId } from "./personal-note-reaction-storage";
+import { facingEffectiveSettings, facingTurnText, loadFacingMeetings, loadFacingSettings } from "./facing-storage";
 // lib/short-term-assembler.ts
 // Reads native app data (chat messages, moments posts/comments) and provides
 // a unified timeline. Replaces the old ShortTermEvent IndexedDB approach.
 // Used by: memory-bank-page (UI display), memory-summarizer (summarization input).
 
-import { getSystemInstructionPromptContent, isReadingDiscussMessage, isSystemInstructionMessage, loadChatSessions, loadChatMessages, resolveSessionCharacterId, type ChatMessage } from "./chat-storage";
+import { getSystemInstructionPromptContent, isReadingDiscussMessage, isSystemInstructionMessage, loadChatSessions, loadChatMessages, type ChatMessage } from "./chat-storage";
 import { buildGroupAdminBracketText } from "./group-admin";
 import { loadMomentPosts, loadMomentComments } from "./moments-storage";
 import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
+import { speakerLookup } from "./memory-speaker";
+import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryConfig } from "./memory-types";
 import { estimateTokens } from "./token-counter";
@@ -17,11 +23,6 @@ import { loadVnProjectionEntries } from "./vn-storage";
 import { loadMapProjectionEntries, loadMapSharedProjectionEntries } from "./map-storage";
 import { loadGameProjectionEntries } from "./game-storage";
 import { loadDiaryEntries } from "./diary-entry-storage";
-import { loadVirtualLifeState } from "./life/life-storage";
-import { loadPhotoWallState } from "./photo-wall-storage";
-import { loadMemoTimelineProjectionEntries } from "./memo-archive-storage";
-import { asPlayerRecordSubject } from "./life/life-timeline-subject";
-import { canSeeLifeSceneMessage } from "./life/life-scene-visibility";
 import type { DiaryEntry, DiaryEntryBlock } from "./diary-entry-types";
 import { loadNoteWallProjectionEntries } from "./notewall-memory";
 import { loadXiaohongshuProjectionEntries } from "./xiaohongshu-memory";
@@ -47,6 +48,11 @@ import {
     resolvePromptTimeAware,
     type PromptTimestampOptions,
 } from "./prompt-time";
+import { getNativeTimelineEntryKey } from "./native-timeline-key";
+import { createAbortError } from "./abort-utils";
+import { mergeShortMemoryEntries, applyShortMemoryToChatHistory, hiddenMemoryKeys, isMemoryEntryDeleted } from "./short-term-memory-records";
+export { getNativeTimelineEntryKey } from "./native-timeline-key";
+export { hideNativeTimelineEntries } from "./short-term-memory-records";
 
 function formatPhotoDirectiveForPrompt(msg: ChatMessage): string {
     const description = msg.mediaData?.label?.trim() || "图片";
@@ -56,22 +62,29 @@ function formatPhotoDirectiveForPrompt(msg: ChatMessage): string {
 
 export type NativeTimelineEntry = {
     id: string;
-    sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "photo_wall" | "memo" | "life" | "phone_widget" | "watch" | "global_watch";
-    sourceDetail?: "direct" | "group" | "system" | "story" | "chat_offline" | "game" | "diary_entry" | "notewall" | "xiaohongshu" | "black_market_theater" | "interview_issue" | "interview_shared_issue" | "cocreate_project" | "checkphone" | "custom_app_event" | "life_shared_event" | "life_scene_message" | "photo_wall_creation" | "anonymous_qa"; // chat sub-type: 1:1 vs group chat vs system note
+    sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "facing";
+    sourceDetail?: "direct" | "group" | "system" | "story" | "chat_offline" | "game" | "diary_entry" | "notewall" | "xiaohongshu" | "black_market_theater" | "interview_issue" | "interview_shared_issue" | "cocreate_project" | "checkphone" | "custom_app_event" | "moments_signature" | "moments_cover" | "personal_note_reaction"; // chat sub-type: 1:1 vs group chat vs system note
     authorType?: "user" | "character" | "npc"; // who authored this entry
     postAuthorType?: "user" | "character"; // for moments: who owns the parent post
     sessionId?: string;
+    storySessionId?: string;
+    chatAccountId?: string;
+    userNickname?: string;
+    originalSpeaker?: string;
+    preCorrectionContent?: string;
+    facingIdentityId?: string | null;
     groupSessionId?: string; // for group chat: which group session
     groupName?: string;      // for group chat: display name of the group
     timestamp: string; // ISO date
     content: string;   // formatted content for display / summarization
     momentsMeta?: NativeMomentMeta;
+    memorySupplement?: boolean;
+    memoryRawContent?: string;
+    memoryScope?: "short" | "shared";
+    sourceLabel?: string;
     customAppId?: string;
     customAppName?: string;
     customAppLabel?: string;
-    /** 生活现场房间 ID；用于调试和重复消除，不参与聊天室归属。 */
-    lifeSceneId?: string;
-    memoNoteId?: string;
 };
 
 export type NativeMomentComment = {
@@ -166,19 +179,28 @@ function formatDiaryEntryForTimeline(entry: DiaryEntry, timeAware: boolean, time
  * @param characterId - The character to load data for
  * @param options.afterTimestamp - Only include entries after this ISO timestamp
  */
-export function loadNativeTimeline(
+function* assembleNativeTimeline(
     characterId: string,
     options?: {
         afterTimestamp?: string;
         userName?: string;
         appId?: import("./settings-types").ContentAppId;
         excludeOfflineSessionId?: string;
-        memoryTarget?: "short_term" | "long_term" | "core";
+        /** 限定聊天账号；undefined 表示跨账号读取，null 表示只读主号。 */
+        chatAccountId?: string | null;
+        excludeChatSessionId?: string;
+        excludeFacingMeetingId?: string;
+        excludeStorySessionId?: string;
+        beforeStoryDate?: string;
+        includeUnsummarizedStory?: boolean;
+        includeDeleted?: boolean;
+        signal?: AbortSignal;
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
     }
-): NativeTimelineEntry[] {
+): Generator<void, NativeTimelineEntry[], void> {
     const entries: NativeTimelineEntry[] = [];
+    let processedMessages = 0;
     const chars = loadCharacters();
     const userName = options?.userName ?? resolveUserIdentity(characterId, options?.appId)?.name ?? "用户";
     const charName = chars.find(c => c.id === characterId)?.name ?? "角色";
@@ -187,20 +209,30 @@ export function loadNativeTimeline(
 
     // ── Chat messages ──
     const sessions = loadChatSessions();
+    const matchesChatAccount = (session: { chatAccountId?: string }) => (
+        options?.chatAccountId === undefined
+        || (session.chatAccountId || null) === options.chatAccountId
+    );
     // Include direct chat session AND group sessions where this character participates
-    const session = sessions.find(s => !s.isGroup && resolveSessionCharacterId(s) === characterId);
-    const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId));
+    const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
+    const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s));
 
+    const namesFor = speakerLookup(characterId);
     // Process group sessions
     for (const gs of groupSessions) {
+        const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
+        const corrected = namesFor(gs.id, gs.chatAccountId);
         const messages = loadChatMessages(gs.id);
         for (const msg of messages) {
+            if (++processedMessages % 100 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
 
+            const originalSpeaker = msg.role === "user" ? msg.senderName || sessionUserName : undefined;
+            const displayName = originalSpeaker ? corrected(msg.id,originalSpeaker) : sessionUserName;
             let sender: string;
-            if (msg.role === "user") sender = userName;
+            if (msg.role === "user") sender = displayName;
             else if (msg.role === "tool") sender = "工具";
             else if (isSystemInstructionMessage(msg)) sender = "系统指令";
             else if (msg.role === "system") continue; // skip system messages in group timeline
@@ -246,9 +278,6 @@ export function loadNativeTimeline(
                 else if (msg.mediaType === "contact_card") {
                     content = `[名片:${msg.mediaData?.contactCardName || msg.mediaData?.label || "联系人"}]`;
                 }
-                else if (msg.mediaType === "family_card") {
-                    content = `[亲属卡邀请:${msg.mediaData?.familyCardId || ""}:${msg.mediaData?.familyCardLabel || "亲属卡"}:每月额度¥${msg.mediaData?.familyCardMonthlyLimit || 0}:发卡方=${msg.mediaData?.familyCardIssuerType === "character" ? "角色" : "用户"}:状态=${msg.mediaData?.familyCardClaimStatus || "pending"}]`;
-                }
                 else if (msg.mediaType === "gift") {
                     const giftName = msg.mediaData?.giftName || msg.mediaData?.label || "礼物";
                     content = msg.mediaData?.recipientName
@@ -277,6 +306,11 @@ export function loadNativeTimeline(
                 id: msg.id,
                 sourceApp: "chat",
                 sourceDetail: "group",
+                authorType: msg.role === "user" ? "user" : "character",
+                chatAccountId: gs.chatAccountId,
+                originalSpeaker,
+                preCorrectionContent: originalSpeaker && displayName !== originalSpeaker ? `${msgLabel} ${originalSpeaker}: ${content}` : undefined,
+                userNickname: originalSpeaker && displayName !== originalSpeaker ? displayName : sessionUserName,
                 groupSessionId: gs.id,
                 groupName: gs.groupName || "群聊",
                 timestamp: msg.createdAt,
@@ -285,11 +319,17 @@ export function loadNativeTimeline(
         }
     }
 
-    if (session) {
+    for (const session of directSessions) {
+        const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
+        const corrected = namesFor(session.id, session.chatAccountId);
         const messages = loadChatMessages(session.id);
         for (const msg of messages) {
+            if (++processedMessages % 100 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
+            if (msg.mediaData?.personalNoteReactionId && isNativeMemorySourceDeleted(characterId, {
+                sourceApp: "diary", id: noteReactionMemoryId(msg.mediaData.personalNoteReactionId),
+            })) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
 
             const msgLabel = formatPromptEventLabel("私聊", msg.createdAt, timeAware, timestampOptions);
@@ -306,9 +346,9 @@ export function loadNativeTimeline(
                         sourceApp: "chat",
                         // 内部备注/头像等事件明确进入私聊短期记忆；普通手动系统指令
                         // 仍保留 system 分类，避免改变已有记忆行为。
-                        sourceDetail: msg.mediaData?.shortTermMemorySource === "anonymous_qa" ? "anonymous_qa" : msg.mediaData?.shortTermMemoryEvent ? "direct" : "system",
+                        sourceDetail: msg.mediaData?.shortTermMemoryEvent ? "direct" : "system",
                         timestamp: msg.createdAt,
-                        content: `${msgLabel} ${msg.mediaData?.shortTermMemorySource === "anonymous_qa" ? "[匿名提问箱]" : msg.mediaData?.shortTermMemoryEvent ? "[私聊事件]" : "[系统指令]"} ${instructionContent}`,
+                        content: `${msgLabel} ${msg.mediaData?.shortTermMemoryEvent ? "[私聊事件]" : "[系统指令]"} ${instructionContent}`,
                     });
                     continue;
                 }
@@ -334,7 +374,9 @@ export function loadNativeTimeline(
                 continue;
             }
 
-            const sender = msg.role === "user" ? userName : msg.role === "tool" ? "工具" : charName;
+            const originalSpeaker = msg.role === "user" ? msg.senderName || sessionUserName : msg.role === "assistant" ? sessionUserName : undefined;
+            const displayName = originalSpeaker ? corrected(msg.id,originalSpeaker) : sessionUserName;
+            const sender = msg.role === "user" ? displayName : msg.role === "tool" ? "工具" : `${charName}（对${displayName}）`;
             let content = stripStateAndInnerForPrompt(msg.content || "");
 
             // Action notifications: always override content to bracket format (stored content is natural language for UI)
@@ -354,9 +396,6 @@ export function loadNativeTimeline(
                 else if (msg.mediaType === "transfer") content = `[转账:${msg.mediaData?.amount ?? 0}:${msg.mediaData?.label || "转账"}]`;
                 else if (msg.mediaType === "contact_card") {
                     content = `[名片:${msg.mediaData?.contactCardName || msg.mediaData?.label || "联系人"}]`;
-                }
-                else if (msg.mediaType === "family_card") {
-                    content = `[亲属卡邀请:${msg.mediaData?.familyCardId || ""}:${msg.mediaData?.familyCardLabel || "亲属卡"}:每月额度¥${msg.mediaData?.familyCardMonthlyLimit || 0}:发卡方=${msg.mediaData?.familyCardIssuerType === "character" ? "角色" : "用户"}:状态=${msg.mediaData?.familyCardClaimStatus || "pending"}]`;
                 }
                 else if (msg.mediaType === "gift") {
                     const giftName = msg.mediaData?.giftName || msg.mediaData?.label || "礼物";
@@ -401,6 +440,13 @@ export function loadNativeTimeline(
                 id: msg.id,
                 sourceApp: "chat",
                 sourceDetail: "direct",
+                sessionId: session.id,
+                chatAccountId: session.chatAccountId,
+                originalSpeaker,
+                preCorrectionContent: originalSpeaker && displayName !== originalSpeaker
+                    ? `${msgLabel} ${msg.role === "user" ? originalSpeaker : charName + "（对" + originalSpeaker + "）"}: ${content}` : undefined,
+                userNickname: originalSpeaker && displayName !== originalSpeaker ? displayName : sessionUserName,
+                authorType: msg.role === "user" ? "user" : "character",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${content}`,
             });
@@ -411,11 +457,27 @@ export function loadNativeTimeline(
     // Each post + its comments become ONE timeline entry.
     const posts = loadMomentPosts();
     for (const post of posts) {
+        if (++processedMessages % 100 === 0) yield;
         if (!canCharacterSeeMomentPost(post, characterId)) continue;
         const isCharPost = post.authorId === characterId;
         const isUserPost = post.authorType === "user";
-        const comments = getVisibleMomentCommentsForCharacter(post, characterId, loadMomentComments(post.id));
-        const likes = getVisibleMomentLikesForCharacter(post, characterId, post.likes);
+        if (
+            isUserPost
+            && options?.chatAccountId !== undefined
+            && (post.chatAccountId || null) !== options.chatAccountId
+        ) continue;
+        const comments = getVisibleMomentCommentsForCharacter(post, characterId, loadMomentComments(post.id))
+            .filter(comment => (
+                comment.authorType !== "user"
+                || options?.chatAccountId === undefined
+                || (comment.chatAccountId || null) === options.chatAccountId
+            ));
+        const likes = getVisibleMomentLikesForCharacter(post, characterId, post.likes)
+            .filter(like => (
+                like.authorType !== "user"
+                || options?.chatAccountId === undefined
+                || (like.chatAccountId || null) === options.chatAccountId
+            ));
         const filteredComments = options?.afterTimestamp
             ? comments.filter(c => c.createdAt > options.afterTimestamp!)
             : comments;
@@ -430,7 +492,7 @@ export function loadNativeTimeline(
         const postAuthor = post.authorType === "character"
             ? chars.find(ch => ch.id === post.authorId)
             : undefined;
-        const authorName = isUserPost ? userName : (post.authorId === characterId ? charName : (postAuthor?.name ?? "某人"));
+        const authorName = isUserPost ? (resolveChatAccountUserIdentity(post.chatAccountId, characterId, "chat")?.name || userName) : (post.authorId === characterId ? charName : (postAuthor?.name ?? "某人"));
         const postAuthorType = isUserPost ? "user" as const : "character" as const;
 
         // Skip entire post if both post and all comments are before afterTimestamp
@@ -451,7 +513,7 @@ export function loadNativeTimeline(
         const structuredComments: NativeMomentComment[] = [];
 
         const resolveLikeName = (like: typeof filteredLikes[number]): string => {
-            if (like.authorType === "user") return userName;
+            if (like.authorType === "user") return resolveChatAccountUserIdentity(like.chatAccountId, characterId, "chat")?.name || userName;
             if (like.authorId === characterId) return charName;
             if (like.authorType === "npc") return like.authorName || "未知";
             return chars.find(ch => ch.id === like.authorId)?.name ?? "未知";
@@ -464,7 +526,7 @@ export function loadNativeTimeline(
 
         // Resolve comment author name
         const resolveCommentName = (c: typeof filteredComments[number]): string => {
-            if (c.authorType === "user") return userName;
+            if (c.authorType === "user") return resolveChatAccountUserIdentity(c.chatAccountId, characterId, "chat")?.name || userName;
             if (c.authorId === characterId) return charName;
             if (c.authorType === "npc") return c.authorName!;
             return chars.find(ch => ch.id === c.authorId)?.name ?? "未知";
@@ -535,12 +597,16 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
         userName,
         charName,
-        memoryTarget: options?.memoryTarget,
+        excludeSessionId: options?.excludeStorySessionId,
+        beforeStoryDate: options?.beforeStoryDate,
+        includeUnsummarized: options?.includeUnsummarizedStory,
     });
     for (const storyEntry of storyEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: storyEntry.id,
-            sessionId: storyEntry.sessionId,
+            storySessionId: storyEntry.sessionId,
+            facingIdentityId: storyEntry.identityId,
             sourceApp: "story",
             sourceDetail: "story",
             timestamp: storyEntry.timestamp,
@@ -557,6 +623,7 @@ export function loadNativeTimeline(
     const offlineEntries = loadChatOfflineProjectionEntries(characterId, {
         afterTimestamp: options?.afterTimestamp,
         excludeSessionId: options?.excludeOfflineSessionId,
+        chatAccountId: options?.chatAccountId,
     });
     for (const offlineEntry of offlineEntries) {
         entries.push({
@@ -599,6 +666,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const vnEntry of vnEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: vnEntry.id,
             sourceApp: "vn",
@@ -654,6 +722,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const gameEntry of gameEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: gameEntry.id,
             sourceApp: "game",
@@ -665,11 +734,14 @@ export function loadNativeTimeline(
     }
 
     // ── Diary entries ──
+    entries.push(...loadNoteReactionMemoryEntries(characterId, resolveUserIdentity()?.id ?? null)
+        .filter(entry => !options?.afterTimestamp || entry.timestamp > options.afterTimestamp));
     const diaryEntries = loadDiaryEntries().filter(entry =>
         entry.characterId === characterId
         && (!options?.afterTimestamp || entry.createdAt > options.afterTimestamp)
     );
     for (const diaryEntry of diaryEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: diaryEntry.id,
             sourceApp: "diary",
@@ -685,6 +757,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const noteWallEntry of noteWallEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: noteWallEntry.id,
             sourceApp: "diary",
@@ -705,6 +778,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const xiaohongshuEntry of xiaohongshuEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: xiaohongshuEntry.id,
             sourceApp: "xiaohongshu",
@@ -725,6 +799,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const checkPhoneEntry of checkPhoneEntries) {
+        if (++processedMessages % 100 === 0) yield;
         const rendered = renderCharacterMacro(renderUserNameMacro(checkPhoneEntry.content, userName), charName);
         entries.push({
             id: checkPhoneEntry.id,
@@ -746,6 +821,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const interviewEntry of interviewEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: interviewEntry.id,
             sourceApp: "interview_magazine",
@@ -766,6 +842,7 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const cocreateEntry of cocreateEntries) {
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: cocreateEntry.id,
             sourceApp: "cocreate",
@@ -787,16 +864,11 @@ export function loadNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const customEntry of customAppEntries) {
+        if (++processedMessages % 100 === 0) yield;
         const label = customEntry.appLabel || customEntry.appName || "APP";
-        const specialSource = customEntry.appId === "life" ? "life"
-            : customEntry.appId === "photo_wall" ? "photo_wall"
-            : customEntry.appId === "phone_widget" ? "phone_widget"
-            : customEntry.appId === "watch" ? "watch"
-            : customEntry.appId === "global_watch" ? "global_watch"
-            : "custom_app";
         entries.push({
             id: customEntry.id,
-            sourceApp: specialSource,
+            sourceApp: "custom_app",
             sourceDetail: "custom_app_event",
             authorType: "user",
             timestamp: customEntry.createdAt,
@@ -812,163 +884,55 @@ export function loadNativeTimeline(
         });
     }
 
-    // ── Completed Photo Wall co-creation records: one event per saved creation session. ──
-    const photoWall = loadPhotoWallState();
-    const photoById = new Map(photoWall.photos.map(photo => [photo.id, photo]));
-    for (const record of photoWall.creationRecords ?? []) {
-        if (options?.afterTimestamp && record.createdAt <= options.afterTimestamp) continue;
-        const linkedPhotos = record.photoIds.map(photoId => photoById.get(photoId)).filter(Boolean);
-        // Public wall semantics: every saved creation is visible to every character.
-        // Do not gate shared-wall history on photo-level share flags or author identity.
-        const photoNames = linkedPhotos.map(photo => photo?.title).filter(Boolean).slice(0, 4);
-        const summary = [record.authorName + "完成了一次照片墙共同创作", record.narrative, photoNames.length ? "关联照片：" + photoNames.join("、") : ""].filter(Boolean).join("；");
-        entries.push({
-            id: "photo_wall_creation:" + record.id,
-            sourceApp: "photo_wall",
-            sourceDetail: "photo_wall_creation",
-            authorType: record.authorType,
-            timestamp: record.createdAt,
-            customAppId: "photo_wall",
-            customAppName: "照片墙",
-            customAppLabel: "共同创作",
-            content: formatStoredPromptEventContent(renderUserNameMacro(summary, userName), {
-                label: "照片墙共同创作", timestamp: record.createdAt, timeAware, timestampOptions,
-            }),
-        });
-    }
-
-    // ── Shared Life timeline (scene actions, whereabouts, schedules and tools) ──
-    // Native chat, moments and diary content already has dedicated projections above.
-    // Only add Life-specific events here to avoid duplicate memory injection.
-    const lifeState = loadVirtualLifeState();
-    const lifeSceneById = new Map(lifeState.scenes.map(scene => [scene.id, scene]));
-    const sceneMessageIds = new Set(lifeState.sceneMessages.map(message => message.id));
-    // 生活现场是限时群聊：每条现场消息按发送时的 visibleTo 快照投影。
-    // 同场景在场角色都拿到同一条消息；不在场/加入之前的角色不会看到。
-    for (const message of lifeState.sceneMessages) {
-        const scene = lifeSceneById.get(message.sceneId);
-        if (!scene || !canSeeLifeSceneMessage(message, scene, characterId)) continue;
-        if (options?.afterTimestamp && message.createdAt <= options.afterTimestamp) continue;
-        const action = message.action?.trim() ?? "";
-        const dialogue = message.dialogue?.trim() ?? "";
-        if (!action && !dialogue && !message.imageId) continue;
-        const speaker = message.role === "player"
-            ? "{{user}}"
-            : (message.speakerName || (message.role === "system" ? "场景旁白" : "角色"));
-        const speech = action && dialogue
-            ? `（动作：${action}）说：“${dialogue}”`
-            : action
-                ? `（动作：${action}）`
-                : dialogue
-                    ? `说：“${dialogue}”`
-                    : "分享了场景图片";
-        entries.push({
-            id: "life_scene_message:" + message.id,
-            sourceApp: "life",
-            sourceDetail: "life_scene_message",
-            authorType: message.role === "player" ? "user" : message.role === "character" ? "character" : undefined,
-            timestamp: message.createdAt,
-            lifeSceneId: message.sceneId,
-            content: formatStoredPromptEventContent(
-                renderUserNameMacro(`[生活现场·${scene.locationName}] ${speaker}${speech}`, userName),
-                { label: "生活现场", timestamp: message.createdAt, timeAware, timestampOptions },
-            ),
-        });
-    }
-    // Historical shared experiences remain visible even if the user temporarily disables
-    // the Life engine; disabling the engine pauses new simulation, not stored memories.
-    for (const fact of lifeState.memories ?? []) {
-        if (!fact.participants.includes(characterId)) continue;
-        if (options?.afterTimestamp && fact.occurredAt <= options.afterTimestamp) continue;
-        entries.push({
-            id: "life_shared_event:" + fact.id,
-            sourceApp: "life",
-            sourceDetail: "life_shared_event",
-            authorType: "user",
-            timestamp: fact.occurredAt,
-            customAppId: "life",
-            customAppName: "生活",
-            customAppLabel: "共同经历",
-            content: formatStoredPromptEventContent(renderUserNameMacro(fact.fact, userName), {
-                label: "共同经历", timestamp: fact.occurredAt, timeAware, timestampOptions,
-            }),
-        });
-    }
-    if (lifeState.settings.enabled) {
-        const characterSceneIds = new Set(
-            lifeState.scenes
-                .filter(scene => scene.participants.some(participant =>
-                    participant.ownerType === "character" && participant.ownerId === characterId
-                    // 只有“此刻仍在这个房间”的角色才能读场景级时间线；
-                    // 曾经参与过的旧场景不能变成持续监听玩家行踪的通道。
-                    && participant.activity !== "离开"
-                ))
-                .map(scene => scene.id)
-        );
-        const characterInvitationIds = new Set(
-            lifeState.invitations
-                .filter(invitation => invitation.characterId === characterId)
-                .map(invitation => invitation.id)
-        );
-        for (const lifeEntry of lifeState.timeline ?? []) {
-            if (options?.afterTimestamp && (lifeEntry.recordedAt ?? lifeEntry.occurredAt) <= options.afterTimestamp) continue;
-            if (!["location", "scene", "action", "dialogue", "schedule", "tool", "system"].includes(lifeEntry.category)) continue;
-            // sceneMessages 已是消息原文来源；timeline 中对应的对话/行动/旁白镜像跳过。
-            if (lifeEntry.sourceId && sceneMessageIds.has(lifeEntry.sourceId)) continue;
-            const belongsToCharacter = lifeEntry.actorId === characterId
-                || (!!lifeEntry.sceneId && characterSceneIds.has(lifeEntry.sceneId))
-                || (!!lifeEntry.sourceId && characterInvitationIds.has(lifeEntry.sourceId));
-            if (!belongsToCharacter) continue;
-            // 玩家自己的生活记录在角色记忆里用 {{user}} 做主语，避免第一人称“我”被当成角色自己的经历。
-            const subject = asPlayerRecordSubject(lifeEntry, lifeState.settings.playerDisplayName);
-            const title = clipTimelineText(subject.title, 180);
-            const details = clipTimelineText(lifeEntry.details ?? "", 500);
-            const label = lifeEntry.category === "dialogue" ? "共同场景对话"
-                : lifeEntry.category === "action" ? "共同场景行动"
-                : lifeEntry.category === "tool" ? "角色工具调用"
-                : lifeEntry.category === "schedule" ? "日程变化"
-                : lifeEntry.category === "location" ? "地点变化"
-                : "生活记录";
-            entries.push({
-                id: "life:" + lifeEntry.id,
-                sourceApp: "life",
-                sourceDetail: "custom_app_event",
-                authorType: lifeEntry.actorId === characterId ? "character" : "user",
-                timestamp: lifeEntry.occurredAt,
-                customAppId: "life",
-                customAppName: "生活",
-                customAppLabel: label,
-                content: formatStoredPromptEventContent(
-                    renderUserNameMacro([title, details].filter(Boolean).join("："), userName),
-                    { label: "生活", timestamp: lifeEntry.occurredAt, timeAware, timestampOptions },
-                ),
-            });
+    {
+        const facingSettings = loadFacingSettings();
+        const identity = options?.appId ? resolveUserIdentity(characterId, options.appId)?.id ?? null : undefined;
+        const seen = new Set<string>();
+        const meetings = loadFacingMeetings(characterId, identity, true, true)
+            .filter(meeting => meeting.type !== "independent" && meeting.id !== options?.excludeFacingMeetingId)
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        for (const meeting of meetings) {
+            if (facingEffectiveSettings(characterId, facingSettings, meeting).memory === false) continue;
+            for (const turn of meeting.turns) {
+                if (turn.participantIds && !turn.participantIds.includes(characterId)) continue;
+                if (++processedMessages % 100 === 0) yield;
+                if (seen.has(turn.id) || (options?.afterTimestamp && turn.at <= options.afterTimestamp)) continue;
+                seen.add(turn.id);
+                const body = facingTurnText(turn);
+                if (!body) continue;
+                const author = turn.role === "user" ? userName : turn.speakerName ?? charName;
+                const label = formatPromptEventLabel("面对面", turn.at, timeAware, timestampOptions);
+                entries.push({ id: turn.id, facingIdentityId:meeting.identityId, sessionId: turn.memorySessionId ?? meeting.id, sourceApp: "facing", authorType: turn.role === "user" ? "user" : "character",
+                    timestamp: turn.at, content: `${label} ${author}（${turn.sceneName}）：${body}` });
+            }
         }
     }
 
-    // Memo timeline contains metadata only; full note bodies stay inside the local archive.
-    for (const memoEntry of loadMemoTimelineProjectionEntries(characterId)) {
-        if (options?.afterTimestamp && memoEntry.timestamp <= options.afterTimestamp) continue;
-        entries.push({
-            id: memoEntry.id,
-            sourceApp: "memo",
-            memoNoteId: memoEntry.memoNoteId,
-            timestamp: memoEntry.timestamp,
-            content: memoEntry.content,
-        });
-    }
+    return mergeShortMemoryEntries(characterId, entries, options?.includeDeleted, options?.afterTimestamp);
+}
 
-    // Sort by timestamp ascending
-    entries.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-    return entries;
+export function loadNativeTimeline(...args: Parameters<typeof assembleNativeTimeline>): NativeTimelineEntry[] {
+    const iterator = assembleNativeTimeline(...args);
+    let step = iterator.next();
+    while (!step.done) step = iterator.next();
+    return step.value;
+}
+
+export async function loadNativeTimelineAsync(...args: Parameters<typeof assembleNativeTimeline>): Promise<NativeTimelineEntry[]> {
+    const signal = args[1]?.signal;
+    if (signal?.aborted) throw createAbortError("扫描已停止");
+    const iterator = assembleNativeTimeline(...args);
+    let step = iterator.next();
+    while (!step.done) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (signal?.aborted) throw createAbortError("扫描已停止");
+        step = iterator.next();
+    }
+    return step.value;
 }
 
 // Fixed order — lower = further from LLM output (appears higher in prompt)
-const FEATURE_ORDER: Record<string, number> = { map: 0, game: 0.5, moments: 1, xiaohongshu: 1.5, checkphone: 1.7, story: 2, vn: 2, theater: 2.2, interview: 2.35, cocreate: 2.4, diary_entry: 2.45, notewall: 2.5, life_scene: 2.55, custom_app: 2.6, group_chat: 3, anonymous_qa: 3.8, chat: 4 };
-// First-class app timelines share the custom-app prompt block and ordering.
-const CUSTOM_APP_TIMELINE_SOURCES = new Set<string>([
-    "custom_app", "photo_wall", "watch", "phone_widget", "life",
-]);
+const FEATURE_ORDER: Record<string, number> = { map: 0, game: 0.5, moments: 1, xiaohongshu: 1.5, checkphone: 1.7, story: 2, vn: 2, theater: 2.2, interview: 2.35, cocreate: 2.4, diary_entry: 2.45, notewall: 2.5, custom_app: 2.6, facing: 2.7, group_chat: 3, chat: 4 };
 // Map appId → XML tag name for the "current feature" wrapper
 const FEATURE_TAG: Record<string, string> = {
     chat: "recent_chat",
@@ -983,10 +947,11 @@ const FEATURE_TAG: Record<string, string> = {
     checkphone: "recent_checkphone",
     interview_magazine: "recent_interview",
     cocreate: "recent_cocreate",
+    facing: "recent_facing",
 };
 
 function getFeatureTag(appId: string): string {
-    return CUSTOM_APP_TIMELINE_SOURCES.has(appId) || appId.startsWith("custom_app:") ? "recent_custom_app" : FEATURE_TAG[appId] ?? FEATURE_TAG.chat;
+    return appId === "custom_app" || appId.startsWith("custom_app:") ? "recent_custom_app" : FEATURE_TAG[appId] ?? FEATURE_TAG.chat;
 }
 
 function isChatOfflineEntry(entry: NativeTimelineEntry): boolean {
@@ -1074,8 +1039,6 @@ export function filterTimelineByAllowedSources(
     return entries.filter(entry => {
         const source = entry.sourceApp;
         if (source === "chat") {
-            // 匿名提问箱是独立的短期事件来源，不跟随普通聊天记录开关一起隐藏。
-            if (entry.sourceDetail === "anonymous_qa") return true;
             if (entry.sourceDetail === "group") return rules.group_chat !== false;
             return rules.chat !== false;
         }
@@ -1096,13 +1059,6 @@ export function filterTimelineByAllowedSources(
  * For history-style appIds, the current feature's block has empty content because
  * the actual content is the history turns (wrapped by the assembler).
  */
-/** 按当前消费 APP 限制总注入条数；原始来源数据始终保留在各自存储中。 */
-function limitTimelineForApp<T>(entries: T[], appId: string, limits?: Record<string, unknown>): T[] {
-    const raw = limits?.[appId];
-    const limit = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
-    return limit ? entries.slice(-limit) : entries;
-}
-
 export function prepareShortTermContext(
     characterId: string,
     appId: string,
@@ -1113,16 +1069,15 @@ export function prepareShortTermContext(
         excludeOfflineSessionId?: string;
         includeNativeToolHistory?: boolean;
         includeDirectChatEntries?: boolean;
-        /** false 时不读取任何 APP 时间线，仅保留本次显式传入的会话消息。 */
-        includeTimeline?: boolean;
+        /** 限定聊天账号；undefined 表示不限制，null 表示主号。 */
+        chatAccountId?: string | null;
+        excludeChatSessionId?: string;
+        excludeFacingMeetingId?: string;
+        timeline?: NativeTimelineEntry[];
         /** 只读取该时间之后的跨应用最近事件；剧情分线用它隔离创建前的短期记忆。 */
         afterTimestamp?: string;
-        /** false 时仅保留剧情 APP 时间线，不读取其他 APP 的相关事件。 */
-        includeOtherApps?: boolean;
-        /** false 时排除其他剧情分线写入公共时间线的事件（只影响 story）。 */
-        includeStoryPublic?: boolean;
-        memoryTarget?: "short_term" | "long_term" | "core";
         timeAware?: boolean;
+        calendarIdentityId?: string | null;
         promptTimestampOptions?: PromptTimestampOptions;
     },
 ): {
@@ -1132,42 +1087,30 @@ export function prepareShortTermContext(
     unifiedRecentItems: UnifiedRecentItem[];
 } {
     const timeAware = resolvePromptTimeAware(options?.timeAware);
-    let timeline: NativeTimelineEntry[] = options?.includeTimeline === false ? [] : loadNativeTimeline(characterId, {
+    let timeline = options?.timeline ?? loadNativeTimeline(characterId, {
         userName: options?.userName,
         appId: appId as import("./settings-types").ContentAppId,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        excludeFacingMeetingId: options?.excludeFacingMeetingId,
+        chatAccountId: undefined,
+        excludeChatSessionId: options?.excludeChatSessionId ?? (appId === "chat" && !options?.includeDirectChatEntries ? options?.history?.[0]?.sessionId : undefined),
         afterTimestamp: options?.afterTimestamp,
-        memoryTarget: options?.memoryTarget,
         timeAware,
         promptTimestampOptions: options?.promptTimestampOptions,
     });
 
-    if (options?.includeOtherApps === false) {
-        timeline = timeline.filter((entry) => entry.sourceApp === "story");
-    }
-    if (options?.includeStoryPublic === false) {
-        timeline = timeline.filter((entry) => entry.sourceApp !== "story");
-    }
     const memConfig = loadMemoryConfig();
-    timeline = filterTimelineByAllowedSources(timeline, memConfig.shortTermAllowedSources);
-    // 生活共同经历摘要不再作为独立 prompt 块；现场消息已经按 visibleTo 进入时间线。
-    // 记忆库 UI 仍然通过 loadNativeTimeline 读取这部分数据。
-    timeline = timeline.filter(entry => entry.sourceDetail !== "life_shared_event");
-    timeline = limitTimelineForApp(timeline, appId, memConfig.shortTermAppLimits as Record<string, unknown> | undefined);
+    timeline = filterTimelineByAllowedSources(mergeShortMemoryEntries(characterId, timeline, false, options?.afterTimestamp), memConfig.shortTermAllowedSources);
 
     // Activation context: full timeline for keyword matching (not truncated)
     const wbActivationContext = timeline.slice(-10).map(e => e.content).join("\n");
     const budget = memConfig.shortTermTokenBudget;
     const currentTag = getFeatureTag(appId);
-    const history = options?.history ?? [];
-    // Offline/life callers often pass the online chat as `history`; keep those
-    // messages once (in history) instead of injecting the same rows again as
-    // `recent_chat`. This preserves the online-chat memory while avoiding the
-    // duplicate block that used to over-weight old topics.
-    const historyMessageIds = new Set(history.map(message => message.id));
+    const history = applyShortMemoryToChatHistory(characterId, options?.history ?? [], appId);
+    const currentHistoryKeys = new Set(history.map(message => `${message.sessionId}\u0000${message.id}`));
     const characterName = loadCharacters().find(c => c.id === characterId)?.name ?? "角色";
     const wrapsCurrentHistory = appId === "chat" || appId === "group_chat" || appId === "story" || appId === "vn" || appId === "adventure";
-    const skipDirectChatEntries = options?.includeDirectChatEntries === false || (appId === "chat" && !options?.includeDirectChatEntries);
+    const skipDirectChatEntries = appId === "chat" && !options?.includeDirectChatEntries;
 
     // ── Collect non-history entries per block ──
     const raw: { tag: string; order: number; entries: NativeTimelineEntry[] }[] = [];
@@ -1178,24 +1121,18 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_moments", order: FEATURE_ORDER.moments, entries: momentsEntries });
     }
 
-    if (appId !== "story") {
-        const storyEntries = timeline.filter(e =>
-            e.sourceApp === "story"
-            && e.sourceDetail !== "black_market_theater"
-            && !isChatOfflineEntry(e)
-        );
-        if (storyEntries.length > 0) {
-            raw.push({ tag: "recent_events", order: FEATURE_ORDER.story, entries: storyEntries });
-        }
-    }
+    const storyEntries = timeline.filter(e =>
+        e.sourceApp === "story" && e.sourceDetail !== "black_market_theater" && !isChatOfflineEntry(e)
+    );
+    if (storyEntries.length) raw.push({ tag: "recent_events", order: FEATURE_ORDER.story, entries: storyEntries });
 
     const theaterEntries = timeline.filter(e => e.sourceApp === "story" && e.sourceDetail === "black_market_theater");
     if (theaterEntries.length > 0) {
         raw.push({ tag: "recent_theater", order: FEATURE_ORDER.theater, entries: theaterEntries });
     }
 
-    if (appId !== "vn") {
-        const vnEntries = timeline.filter(e => e.sourceApp === "vn");
+    if (appId !== "vn" || timeline.some(entry => entry.sourceApp === "vn" && entry.memorySupplement)) {
+        const vnEntries = timeline.filter(e => e.sourceApp === "vn" && (appId !== "vn" || e.memorySupplement));
         if (vnEntries.length > 0) {
             raw.push({ tag: "recent_events", order: FEATURE_ORDER.vn, entries: vnEntries });
         }
@@ -1214,7 +1151,7 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_game", order: FEATURE_ORDER.game, entries: gameEventEntries });
     }
 
-    const diaryEntries = timeline.filter(e => e.sourceApp === "diary" && e.sourceDetail === "diary_entry");
+    const diaryEntries = timeline.filter(e => e.sourceApp === "diary" && (e.sourceDetail === "diary_entry" || e.sourceDetail === "personal_note_reaction"));
     if (diaryEntries.length > 0) {
         raw.push({ tag: "recent_diary", order: FEATURE_ORDER.diary_entry, entries: diaryEntries });
     }
@@ -1244,12 +1181,10 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_cocreate", order: FEATURE_ORDER.cocreate, entries: cocreateEntries });
     }
 
-    const lifeSceneEntries = timeline.filter(e => e.sourceDetail === "life_scene_message");
-    if (lifeSceneEntries.length > 0) {
-        raw.push({ tag: "recent_life_scene", order: FEATURE_ORDER.life_scene, entries: lifeSceneEntries });
-    }
+    const facingEntries = timeline.filter(e => e.sourceApp === "facing");
+    if (facingEntries.length) raw.push({ tag: "recent_facing", order: FEATURE_ORDER.facing, entries: facingEntries });
 
-    const customAppEntries = timeline.filter(e => CUSTOM_APP_TIMELINE_SOURCES.has(e.sourceApp) && e.sourceDetail !== "life_scene_message");
+    const customAppEntries = timeline.filter(e => e.sourceApp === "custom_app");
     if (customAppEntries.length > 0) {
         raw.push({ tag: "recent_custom_app", order: FEATURE_ORDER.custom_app, entries: customAppEntries });
     }
@@ -1263,23 +1198,16 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_group_chat", order: FEATURE_ORDER.group_chat, entries: groupChatEntries });
     }
 
-    // Anonymous Q&A events remain individual timeline records, but use their own source tag.
-    const anonymousQaEntries = timeline.filter(e => e.sourceApp === "chat" && e.sourceDetail === "anonymous_qa");
-    if (anonymousQaEntries.length > 0) {
-        raw.push({ tag: "recent_anonymous_qa", order: FEATURE_ORDER.anonymous_qa, entries: anonymousQaEntries });
-    }
-
     // Direct chat from timeline — skipped only when the current history already comes from chat/group_chat.
-    // Also skip rows already present in `history` (offline/life callers pass online chat as history).
     if (!skipDirectChatEntries) {
-        const chatEntries = timeline.filter(e =>
-            e.sourceApp === "chat"
-            && e.sourceDetail === "direct"
-            && !historyMessageIds.has(e.id),
-        );
+        const chatEntries = timeline.filter(e => e.sourceApp === "chat" && e.sourceDetail === "direct");
         if (chatEntries.length > 0) {
             raw.push({ tag: "recent_chat", order: FEATURE_ORDER.chat, entries: chatEntries });
         }
+    }
+    if (skipDirectChatEntries) {
+        const otherChats = timeline.filter(e => e.sourceApp === "chat" && e.sourceDetail === "direct" && (e.sessionId !== options?.excludeChatSessionId || (e.memorySupplement && !currentHistoryKeys.has(`${e.sessionId}\u0000${e.id}`))));
+        if (otherChats.length) raw.push({ tag: "recent_chat", order: FEATURE_ORDER.chat, entries: otherChats });
     }
 
     const offlineGroupChatEntries = timeline.filter(e => isChatOfflineEntry(e) && e.groupSessionId);
@@ -1287,9 +1215,7 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_group_chat", order: FEATURE_ORDER.group_chat, entries: offlineGroupChatEntries });
     }
 
-    const offlineDirectChatEntries = skipDirectChatEntries
-        ? []
-        : timeline.filter(e => isChatOfflineEntry(e) && !e.groupSessionId);
+    const offlineDirectChatEntries = timeline.filter(e => isChatOfflineEntry(e) && !e.groupSessionId);
     if (offlineDirectChatEntries.length > 0) {
         raw.push({ tag: "recent_chat", order: FEATURE_ORDER.chat, entries: offlineDirectChatEntries });
     }
@@ -1321,8 +1247,9 @@ export function prepareShortTermContext(
     const entryMeta = new Map<string, { entry: NativeTimelineEntry; sourceTag: string }>();
     for (const r of raw) {
         for (const e of r.entries) {
-            entryMeta.set(e.id, { entry: e, sourceTag: r.tag });
-            pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: e.id, sourceTag: r.tag });
+            const key = getNativeTimelineEntryKey(e);
+            entryMeta.set(key, { entry: e, sourceTag: r.tag });
+            pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: key, sourceTag: r.tag });
         }
     }
     for (let i = 0; i < history.length; i++) {
@@ -1364,7 +1291,7 @@ export function prepareShortTermContext(
     // Build recentBlocks from surviving entries
     const recentBlocks: RecentBlock[] = [];
     for (const r of raw) {
-        const surviving = r.entries.filter(e => survivingEntryIds.has(e.id));
+        const surviving = r.entries.filter(e => survivingEntryIds.has(getNativeTimelineEntryKey(e)));
         if (surviving.length === 0) continue;
         recentBlocks.push({ tag: r.tag, content: surviving.map(e => e.content).join("\n\n") });
     }
@@ -1399,11 +1326,30 @@ export function prepareShortTermContext(
         });
     }
 
+    if (appId === "chat" || appId === "story" || appId === "facing") {
+        const input = [...history].reverse().find(message => message.role === "user")?.content || "";
+        const sentIds = new Set([...truncatedHistory.map(message => message.id),
+            ...timeline.filter(entry => survivingEntryIds.has(getNativeTimelineEntryKey(entry))).map(entry => entry.id)]);
+        const chatDays: NativeTimelineEntry[] = appId === "chat" ? history.filter(message => message.role === "user")
+            .map(message => ({ id: message.id, timestamp: message.createdAt, content: "", authorType: "user", sourceApp: "chat", sourceDetail: "direct" })) : [];
+        const calendarTimeline = timeline.filter(entry => entry.sourceApp !== "chat"
+            || (entry.chatAccountId ?? null) === (options?.chatAccountId ?? null));
+        const calendar = recallCalendar({
+            characterId,
+            identityId: options?.calendarIdentityId === undefined
+                ? resolveUserIdentity(characterId, appId)?.id : options.calendarIdentityId,
+        }, [...calendarTimeline, ...chatDays], input, sentIds, options?.afterTimestamp, appId, history.slice(-3,-1).map(m => m.content).join("\n"));
+        if (calendar) {
+            recentBlocks.push({ tag: "memory_calendar", content: calendar });
+            unifiedRecentItems.push({ kind: "event", sourceApp: appId, sourceTag: "memory_calendar", timestamp: new Date().toISOString(), text: calendar });
+        }
+    }
+
     return { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems };
 }
 
 function buildNativeTimelineKey(entry: NativeTimelineEntry): string {
-    return [entry.sourceApp, entry.sourceDetail ?? "", entry.groupSessionId ?? "", entry.id].join(":");
+    return getNativeTimelineEntryKey(entry);
 }
 
 export function prepareGroupShortTermContext(
@@ -1414,6 +1360,8 @@ export function prepareGroupShortTermContext(
         excludeGroupSessionId?: string;
         excludeOfflineSessionId?: string;
         includeNativeToolHistory?: boolean;
+        chatAccountId?: string | null;
+        timelines?: Map<string, NativeTimelineEntry[]>;
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
     },
@@ -1423,31 +1371,35 @@ export function prepareGroupShortTermContext(
     unifiedRecentItems: UnifiedRecentItem[];
 } {
     const uniqueCharacterIds = [...new Set(characterIds)];
+    for (const characterId of uniqueCharacterIds) history = applyShortMemoryToChatHistory(characterId, history, "group_chat");
+    const currentHistoryKeys = new Set(history.map(message => `${message.sessionId}\u0000${message.id}`));
     const timelineByKey = new Map<string, NativeTimelineEntry>();
     const timeAware = resolvePromptTimeAware(options?.timeAware);
     const memConfig = loadMemoryConfig();
     const allowed = memConfig.shortTermAllowedSources ?? {};
 
     for (const characterId of uniqueCharacterIds) {
-        let timeline = loadNativeTimeline(characterId, {
+        let timeline = options?.timelines?.get(characterId) ?? loadNativeTimeline(characterId, {
             userName: options?.userName,
             appId: "group_chat",
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
+            chatAccountId: undefined,
             timeAware,
             promptTimestampOptions: options?.promptTimestampOptions,
         });
-        timeline = filterTimelineByAllowedSources(timeline, allowed);
-        timeline = timeline.filter(entry => entry.sourceDetail !== "life_shared_event");
-        timeline = limitTimelineForApp(timeline, "group_chat", memConfig.shortTermAppLimits as Record<string, unknown> | undefined);
+        timeline = filterTimelineByAllowedSources(mergeShortMemoryEntries(characterId, timeline), allowed);
         for (const entry of timeline) {
-            if (entry.sourceApp === "chat" && entry.sourceDetail === "group" && entry.groupSessionId === options?.excludeGroupSessionId) {
+            if (entry.sourceDetail === "personal_note_reaction") continue;
+            if (entry.sourceApp === "chat" && entry.sourceDetail === "group" && entry.groupSessionId === options?.excludeGroupSessionId
+                && (!entry.memorySupplement || currentHistoryKeys.has(`${entry.groupSessionId}\u0000${entry.id}`))) {
                 continue;
             }
             timelineByKey.set(buildNativeTimelineKey(entry), entry);
         }
     }
 
-    const timeline = [...timelineByKey.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    const deleted = new Set(uniqueCharacterIds.flatMap(id => [...hiddenMemoryKeys(id)]));
+    const timeline = [...timelineByKey.values()].filter(entry => !isMemoryEntryDeleted(entry, deleted)).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     const activationPool = [
         ...timeline.map(entry => ({ timestamp: entry.timestamp, content: entry.content })),
         ...history.filter(msg => msg.mediaType !== "tool_notice").map(msg => ({ timestamp: msg.createdAt, content: msg.content })),
@@ -1522,12 +1474,10 @@ export function prepareGroupShortTermContext(
         raw.push({ tag: "recent_cocreate", order: FEATURE_ORDER.cocreate, entries: cocreateEntries });
     }
 
-    const lifeSceneEntries = timeline.filter(e => e.sourceDetail === "life_scene_message");
-    if (lifeSceneEntries.length > 0) {
-        raw.push({ tag: "recent_life_scene", order: FEATURE_ORDER.life_scene, entries: lifeSceneEntries });
-    }
+    const facingEntries = timeline.filter(e => e.sourceApp === "facing");
+    if (facingEntries.length) raw.push({ tag: "recent_facing", order: FEATURE_ORDER.facing, entries: facingEntries });
 
-    const customAppEntries = timeline.filter(e => CUSTOM_APP_TIMELINE_SOURCES.has(e.sourceApp) && e.sourceDetail !== "life_scene_message");
+    const customAppEntries = timeline.filter(e => e.sourceApp === "custom_app");
     if (customAppEntries.length > 0) {
         raw.push({ tag: "recent_custom_app", order: FEATURE_ORDER.custom_app, entries: customAppEntries });
     }
@@ -1535,11 +1485,6 @@ export function prepareGroupShortTermContext(
     const groupChatEntries = timeline.filter(e => e.sourceApp === "chat" && e.sourceDetail === "group");
     if (groupChatEntries.length > 0) {
         raw.push({ tag: "recent_group_chat", order: FEATURE_ORDER.group_chat, entries: groupChatEntries });
-    }
-
-    const anonymousQaEntries = timeline.filter(e => e.sourceApp === "chat" && e.sourceDetail === "anonymous_qa");
-    if (anonymousQaEntries.length > 0) {
-        raw.push({ tag: "recent_anonymous_qa", order: FEATURE_ORDER.anonymous_qa, entries: anonymousQaEntries });
     }
 
     const directChatEntries = timeline.filter(e => e.sourceApp === "chat" && e.sourceDetail === "direct");
@@ -1630,11 +1575,11 @@ export function prepareGroupShortTermContext(
                                     entry.sourceApp === "checkphone" ? "recent_checkphone" :
                                         entry.sourceApp === "interview_magazine" ? "recent_interview" :
                                                 entry.sourceApp === "cocreate" ? "recent_cocreate" :
-                                                    CUSTOM_APP_TIMELINE_SOURCES.has(entry.sourceApp) ? "recent_custom_app" :
+                                                    entry.sourceApp === "facing" ? "recent_facing" :
+                                                    entry.sourceApp === "custom_app" ? "recent_custom_app" :
                                                         entry.sourceApp === "story" && entry.sourceDetail === "black_market_theater" ? "recent_theater" :
                                                             entry.sourceApp === "diary" && entry.sourceDetail === "diary_entry" ? "recent_diary" :
                                                                 entry.sourceApp === "diary" && entry.sourceDetail === "notewall" ? "recent_notewall" :
-                                                                    entry.sourceApp === "chat" && entry.sourceDetail === "anonymous_qa" ? "recent_anonymous_qa" :
                                                                     entry.sourceApp === "chat" ? "recent_chat" : "recent_events"
                 ),
                 text: entry.content,

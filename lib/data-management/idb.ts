@@ -21,6 +21,7 @@ import {
   type MediaResolver,
 } from "./serializers";
 import { kvEntries, kvGet, kvRemove, kvSetAsync } from "../kv-db";
+import { isFavoriteBackupItem } from "../favorites-transfer";
 
 type SourceStats = {
   records: number;
@@ -73,7 +74,7 @@ function getArrayMergeKey(value: unknown): string | null {
   return null;
 }
 
-function tryMergeJsonArrayByKey(existingRaw: string, incomingRaw: string): string | null {
+function tryMergeJsonArrayByKey(existingRaw: string, incomingRaw: string, overwrite=true): string | null {
   let existing: unknown;
   let incoming: unknown;
   try {
@@ -106,34 +107,13 @@ function tryMergeJsonArrayByKey(existingRaw: string, incomingRaw: string): strin
     }
     const before = JSON.stringify(merged[existingIndex]);
     const after = JSON.stringify(item);
-    if (before !== after) {
+    if (overwrite && before !== after) {
       merged[existingIndex] = item;
       changed = true;
     }
   }
 
   return changed ? JSON.stringify(merged) : null;
-}
-
-// Single-key JSON state (wallet/life/cloud config) used to be skipped entirely in
-// merge mode because only arrays were merged. Merge plain objects with the
-// incoming backup winning, so restoring a backup actually brings those modules
-// back while still preserving fields the backup predates.
-function tryMergeJsonObject(existingRaw: string, incomingRaw: string): string | null {
-  let existing: unknown;
-  let incoming: unknown;
-  try {
-    existing = JSON.parse(existingRaw);
-    incoming = JSON.parse(incomingRaw);
-  } catch {
-    return null;
-  }
-  if (!isRecord(existing) || !isRecord(incoming)) return null;
-  if (isEffectivelyEmptyJson(incoming)) return null;
-  const merged = { ...existing, ...incoming };
-  const before = JSON.stringify(existing);
-  const after = JSON.stringify(merged);
-  return before === after ? null : after;
 }
 
 function isEffectivelyEmptyJson(value: unknown): boolean {
@@ -252,6 +232,9 @@ function recordTimeMs(value: Record<string, unknown>): number | null {
 
 type ImageRangeResult = { skip: boolean; value: unknown };
 
+/** Runs after the read transaction ends; undefined skips a record. */
+export type ExportRecordTransform = (value: unknown, storeName: string) => Promise<unknown>;
+
 /**
  * Build a backup-only copy with old dynamic images removed.
  * Text, messages, posts and comments remain intact; the live IndexedDB record is never mutated.
@@ -283,6 +266,7 @@ function filterOldDynamicImages(
     const mediaType = value.mediaType;
     const mediaData = isRecord(value.mediaData) ? value.mediaData : null;
     const isImageMessage = mediaType === "image"
+      || (mediaType === "moment_share" && typeof value.mediaUrl === "string")
       || (mediaType === "media_file" && mediaData?.fileType === "image")
       || (typeof value.mediaUrl === "string" && value.mediaUrl.startsWith("data:image/"));
     const isImageShare = mediaType === "xiaohongshu_note_share"
@@ -308,6 +292,8 @@ async function exportIndexedDbSource(
   collector?: MediaCollector,
   excludeMedia = false,
   imageCutoffMs?: number,
+  transform?: ExportRecordTransform,
+  retainMedia?: (value:any,storeName:string)=>boolean,
 ): Promise<IndexedDbSourceBackup> {
   const db = await openDb(source.dbName);
   if (!db) {
@@ -360,9 +346,11 @@ async function exportIndexedDbSource(
         rawRecords[index] = undefined as unknown as StoreRecordBackup;
         const filtered = filterOldDynamicImages(source.dbName, storeName, record.value, imageCutoffMs);
         if (filtered.skip) continue;
+        const value = transform ? await transform(filtered.value, storeName) : filtered.value;
+        if (value === undefined) continue;
         records.push({
           key: await serializeValue(record.key),
-          value: await serializeValue(filtered.value, collector, { excludeMedia }),
+          value: await serializeValue(value, collector, { excludeMedia:excludeMedia&&!retainMedia?.(value,storeName) }),
         });
       }
 
@@ -447,8 +435,10 @@ export async function exportSource(
   collector?: MediaCollector,
   excludeMedia = false,
   imageCutoffMs?: number,
+  transform?: ExportRecordTransform,
+  retainMedia?: (value:any,storeName:string)=>boolean,
 ): Promise<SourceBackup> {
-  if (source.type === "indexeddb") return exportIndexedDbSource(source, collector, excludeMedia, imageCutoffMs);
+  if (source.type === "indexeddb") return exportIndexedDbSource(source, collector, excludeMedia, imageCutoffMs, transform,retainMedia);
   if (source.type === "kv") return exportKvSource(source, collector);
   return exportLocalStorageSource(source, collector);
 }
@@ -604,11 +594,51 @@ async function ensureStores(dbName: string, specs: StoreSpec[]): Promise<IDBData
   return db;
 }
 
+/** Local archives merge nested calendar collections and keep unmatched IDs in both modes. */
+function localValue(key:string,before:string,after:string,overwrite:boolean){
+  const list=tryMergeJsonArrayByKey(before,after,overwrite);
+  if(list)return list;
+  try{
+    const a=JSON.parse(before),b=JSON.parse(after);
+    if(Array.isArray(a)&&Array.isArray(b)&&a.length&&a.every(getArrayMergeKey)&&b.every(getArrayMergeKey))return before;
+    if(!isRecord(a)||!isRecord(b))return null;
+    const merge=(x:any,y:any):any=>{
+      if(x===undefined)return y;
+      if(y===undefined)return x;
+      if(Array.isArray(x)&&Array.isArray(y)&&x.every(getArrayMergeKey)&&y.every(getArrayMergeKey)){
+        const rows=new Map(x.map(v=>[getArrayMergeKey(v),v]));
+        for(const item of y){
+          const id=getArrayMergeKey(item),prev=rows.get(id);
+          if(!prev||overwrite)rows.set(id,item);
+          if(prev&&Array.isArray(prev.items)&&Array.isArray(item.items))rows.set(id,{...rows.get(id),items:merge(prev.items,item.items)});
+        }
+        return [...rows.values()];
+      }
+      return overwrite?y:x;
+    };
+    const result=overwrite?{...a,...b}:{...b,...a};
+    if(key==="ai_phone_calendar_plans_v1")result.plans=merge(a.plans,b.plans);
+    else if(key.startsWith("ai_phone_memory_calendar_v1:")){
+      for(const field of ["records","tags"])result[field]=merge(a[field],b[field]);
+      result.hidden=[...new Set([...(Array.isArray(a.hidden)?a.hidden:[]),...(Array.isArray(b.hidden)?b.hidden:[])])];
+    }else if(key==="ai_phone_occasions_v1"){
+      // Both local and cloud archives store all holiday templates under one key.
+      // Preserve unmatched IDs even when an empty template list already exists.
+      result.presets=merge(a.presets,b.presets);
+      const left=a.dates as any,right=b.dates as any;
+      result.dates=Object.fromEntries(Object.keys({...left,...right}).map(id=>[id,merge(left?.[id],right?.[id])]));
+      result.policies=overwrite?{...a.policies as any,...b.policies as any}:{...b.policies as any,...a.policies as any};
+    }else return null;
+    return JSON.stringify(result);
+  }catch{return null;}
+}
+
 export async function importSource(
   payload: SourceBackup,
   overwrite = false,
   resolver?: MediaResolver,
   onProgress?: (done: number, total: number) => void,
+  local=false,
 ): Promise<{ added: number; skipped: number; overwritten: number; errors: string[] }> {
   const result = { added: 0, skipped: 0, overwritten: 0, errors: [] as string[] };
   const totalRecords = payload.type === "indexeddb"
@@ -655,13 +685,15 @@ export async function importSource(
           result.added += 1;
           continue;
         }
+        const mergeCalendar = local || record.key === "ai_phone_occasions_v1";
+        const combined = mergeCalendar ? localValue(record.key,existing,incoming,overwrite) : null;
+        if(combined===existing){result.skipped++;continue;}
         if (overwrite) {
-          await kvSetAsync(record.key, incoming);
+          await kvSetAsync(record.key, combined??incoming);
           result.overwritten += 1;
           continue;
         }
-        const merged = tryMergeJsonArrayByKey(existing, incoming)
-          ?? tryMergeJsonObject(existing, incoming)
+        const merged = mergeCalendar ? combined ?? tryReplaceEmptyJsonValue(existing,incoming) : tryMergeJsonArrayByKey(existing, incoming)
           ?? tryReplaceEmptyJsonValue(existing, incoming);
         if (!merged) {
           result.skipped += 1;
@@ -703,11 +735,35 @@ export async function importSource(
           const record = storePayload.records[recordIndex];
           const key = await deserializeValue(record.key);
           const value = await deserializeValue(record.value, resolver);
+          if (payload.dbName === "AiPhoneFavoritesDB" && (storePayload.name !== "items" || !isFavoriteBackupItem(value) || (key !== undefined && key !== value.id))) {
+            throw new Error("收藏记录格式损坏");
+          }
           const hasKey = key !== undefined && key !== null;
           const transaction = db.transaction(storePayload.name, "readwrite");
           done = transactionDone(transaction);
           const store = transaction.objectStore(storePayload.name);
           const existing = hasKey ? await runRequest(store.get(key as IDBValidKey)) : undefined;
+          // A split backup's empty media placeholders must never erase a resident original.
+          if (existing !== undefined && overwrite) {
+            const old=existing as any,next=value as any;
+            if(payload.dbName==="AiPhoneYearReviewsDB"&&old?.music?.size&&next?.musicOmitted&&old.characterId===next.characterId&&old.identityId===next.identityId&&old.account===next.account){
+              next.music=old.music;delete next.musicOmitted;
+            }
+            if(old?.blob?.size && next?.blob instanceof Blob && !next.blob.size)next.blob=old.blob;
+            if(old?.dataUrl && next?.dataUrl==="")next.dataUrl=old.dataUrl;
+            const preserve=(a:any,b:any)=>{
+              if(a?.mediaUrl && b && !b.mediaUrl && (b.avOmitted||b.imageBackupRefs?.mediaUrl)){
+                b.mediaUrl=a.mediaUrl;
+                delete b.avOmitted;
+              }
+            };
+            if(payload.dbName==="AiPhoneChatDB" && old?.sessionId===next?.sessionId)preserve(old,next);
+            if(payload.dbName==="AiPhoneFavoritesDB"&&old?.scopeKey===next?.scopeKey)
+              for(const entry of next.entries)preserve(old.entries?.find((e:any)=>e.id===entry.id),entry);
+            if(old instanceof Blob && old.size && next instanceof Blob && !next.size){
+              await done;result.skipped++;continue;
+            }
+          }
           if (existing !== undefined && !overwrite) {
             await done;
             result.skipped += 1;

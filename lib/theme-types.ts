@@ -1,4 +1,4 @@
-import type { DesktopIconId } from "@/lib/desktop-config";
+import type { DesktopIconId, IconId } from "@/lib/desktop-config";
 
 /* ═══════════════════════════════════════════
    Asset types (wallpaper + icon skin + font)
@@ -12,7 +12,8 @@ export type ThemeAssetType =
   | "chat_bg"
   | "sticker"
   | "vn_scene"
-  | "vn_sprite";
+  | "vn_sprite"
+  | "facing_media";
 
 /* ═══════════════════════════════════════════
    Icon skin scheme (multi-scheme preserved)

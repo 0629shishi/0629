@@ -1,6 +1,7 @@
 "use client";
 
 import { Component, memo, useCallback, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
+import { FavoritesApp } from "@/components/favorites/favorites-app";
 
 import { updateStatusBarTone } from "@/lib/bg-tone";
 import { loadDeviceCompatibilitySettings } from "@/lib/device-compatibility";
@@ -4738,6 +4739,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
         />
       );
     }
+  if (activeApp === "favorites") {
+    return <FavoritesApp onClose={() => setActiveApp(null)} />;
+  }
+
 
     if (activeApp === "settings") {
       return (

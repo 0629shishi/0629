@@ -6,19 +6,12 @@ import type {
     McpServerConfig,
     McpDiscoveredTool,
 } from "./settings-types";
-import { SEARCH_PROVIDERS, searchEndpoint, type SearchProviderId } from "./search-providers";
 import {
     findEnabledInternalSubToolDefinition,
     getEnabledInternalCapabilities,
-    getInternalCapability,
     getInternalCapabilityToolDefinition,
-    LIFE_INVITATION_CAPABILITY_ID,
-    LIFE_FOLLOW_CAPABILITY_ID,
-    LIFE_SCHEDULE_CAPABILITY_ID,
 } from "./internal-capability-storage";
 import { loadCustomAppToolsForContext, type RegisteredCustomAppExtension } from "./custom-app-sdk-registry";
-import { LIFE_TOOL_DEFINITIONS } from "./life/life-tools";
-import { loadVirtualLifeState } from "./life/life-storage";
 import type { CustomAppToolDefinition } from "./custom-app-types";
 import {
     BUILTIN_PHONE_WORKFLOW_PACKAGE,
@@ -356,7 +349,7 @@ export type EnabledTool = {
     description: string;
     parameterSchema: string;
     usageGuide?: string;
-    source: "rest" | "rest_package" | "composite" | "composite_package" | "mcp" | "mcp_server" | "internal" | "custom_app" | "custom_app_package" | "life";
+    source: "rest" | "rest_package" | "composite" | "composite_package" | "mcp" | "mcp_server" | "internal" | "custom_app" | "custom_app_package";
     sourceId: string;       // RestToolConfig.id or McpServerConfig.id
     customAppId?: string;
     customAppName?: string;
@@ -490,90 +483,12 @@ export function getEnabledTools(appId?: string): EnabledTool[] {
         });
     }
 
-    {
-        // Life actions are global toolbox capabilities, available outside the Life APP too.
-        const lifeSettings = loadVirtualLifeState().settings;
-        if (lifeSettings.enabled) {
-            for (const tool of LIFE_TOOL_DEFINITIONS) {
-                const toolId = tool.id;
-                const capabilityId = toolId === "life_propose_invitation"
-                    ? LIFE_INVITATION_CAPABILITY_ID
-                    : toolId === "life_request_follow"
-                        ? LIFE_FOLLOW_CAPABILITY_ID
-                        : LIFE_SCHEDULE_CAPABILITY_ID;
-                const capability = getInternalCapability(capabilityId);
-                const isScheduleRead = toolId === "life_view_schedule";
-                const isScheduleWrite = toolId === "life_create_schedule"
-                    || toolId === "life_change_schedule"
-                    || toolId === "life_cancel_schedule"
-                    || toolId === "life_move_location";
-                const allowed = capability?.enabled && capability.mode !== "off"
-                    && (isScheduleRead || lifeSettings.enableCharacterAutonomy)
-                    && (toolId === "life_propose_invitation"
-                    ? lifeSettings.enableInvitations
-                    : toolId === "life_request_follow"
-                        ? lifeSettings.enableFollowRequestTool
-                        : isScheduleRead
-                            ? true
-                            : isScheduleWrite
-                                ? lifeSettings.enableScheduleChangeTool
-                                : false);
-                // Several life actions share one capability (all schedule actions
-                // map to life_schedule); keep sourceId unique per action or React
-                // list/select keys collide on the Reality Bridge page.
-                if (allowed) tools.push({ name: tool.name, description: tool.description, parameterSchema: tool.parameterSchema, source: "life", sourceId: `${capabilityId}:${toolId}` });
-            }
-        }
-    }
-
     return tools;
 }
 
 export function findEnabledToolForSchema(name: string, appId?: string, macroContext?: ToolNameMacroContext): EnabledTool | undefined {
-    const enabled = getEnabledTools(appId);
-    // 生活工具对模型展示中文名；历史上下文里可能还留着 life_* 内部 ID，这里统一映射。
-    const requestedName = LIFE_TOOL_DEFINITIONS.find(tool => tool.id === name)?.name ?? name;
-    const matches = (tool: EnabledTool) => toolNameMatches(tool.name, requestedName, macroContext);
-    // Match the runtime dispatcher priority: life, internal, REST,
-    // composite, MCP, then custom apps. This prevents a duplicate name from exposing
-    // one tool's schema while executeSingleToolCall dispatches to another tool.
-    const lifeDirect = enabled.find(t => t.source === "life" && matches(t));
-    if (lifeDirect) return lifeDirect;
-
-    const internalDirect = enabled.find(t => t.source === "internal" && matches(t));
-    if (internalDirect) return internalDirect;
-
-    const internalSubTool = findEnabledInternalSubToolDefinition(name, appId);
-    if (internalSubTool) {
-        return {
-            name: internalSubTool.tool.name,
-            description: internalSubTool.tool.description,
-            parameterSchema: internalSubTool.tool.parameterSchema,
-            usageGuide: internalSubTool.tool.usageGuide,
-            source: "internal",
-            sourceId: internalSubTool.capability.id,
-        };
-    }
-
-    const restDirect = enabled.find(t => (t.source === "rest" || t.source === "rest_package") && matches(t));
-    if (restDirect) return restDirect;
-
-    const restPackages = loadRestToolPackages().filter(pkg => pkg.enabled);
-    const restPackageIds = new Set(restPackages.map(pkg => pkg.id));
-    for (const tool of loadRestTools()) {
-        if (!tool.enabled || !tool.packageId || !restPackageIds.has(tool.packageId)) continue;
-        if (!toolNameMatches(tool.name, name, macroContext)) continue;
-        return {
-            name: tool.name,
-            description: tool.description,
-            parameterSchema: tool.parameterSchema,
-            source: "rest",
-            sourceId: tool.id,
-        };
-    }
-
-    const compositeDirect = enabled.find(t => (t.source === "composite" || t.source === "composite_package") && matches(t));
-    if (compositeDirect) return compositeDirect;
+    const direct = getEnabledTools(appId).find(t => toolNameMatches(t.name, name, macroContext));
+    if (direct) return direct;
 
     const compositePackages = loadCompositeToolPackages().filter(pkg => pkg.enabled);
     const compositePackageIds = new Set(compositePackages.map(pkg => pkg.id));
@@ -589,8 +504,31 @@ export function findEnabledToolForSchema(name: string, appId?: string, macroCont
         };
     }
 
-    const mcpServerDirect = enabled.find(t => t.source === "mcp_server" && matches(t));
-    if (mcpServerDirect) return mcpServerDirect;
+    const packages = loadRestToolPackages().filter(pkg => pkg.enabled);
+    const packageIds = new Set(packages.map(pkg => pkg.id));
+    for (const tool of loadRestTools()) {
+        if (!tool.enabled || !tool.packageId || !packageIds.has(tool.packageId)) continue;
+        if (!toolNameMatches(tool.name, name, macroContext)) continue;
+        return {
+            name: tool.name,
+            description: tool.description,
+            parameterSchema: tool.parameterSchema,
+            source: "rest",
+            sourceId: tool.id,
+        };
+    }
+
+    const internalSubTool = findEnabledInternalSubToolDefinition(name, appId);
+    if (internalSubTool) {
+        return {
+            name: internalSubTool.tool.name,
+            description: internalSubTool.tool.description,
+            parameterSchema: internalSubTool.tool.parameterSchema,
+            usageGuide: internalSubTool.tool.usageGuide,
+            source: "internal",
+            sourceId: internalSubTool.capability.id,
+        };
+    }
 
     for (const s of loadMcpServers()) {
         if (!s.enabled || !s.discoveredTools) continue;
@@ -619,10 +557,6 @@ export function findEnabledToolForSchema(name: string, appId?: string, macroCont
             customToolId: tool.id,
         };
     }
-
-    // Preserve the grouped custom-app entry when an app exposes multiple tools.
-    const customAppPackage = enabled.find(t => t.source === "custom_app_package" && matches(t));
-    if (customAppPackage) return customAppPackage;
     return undefined;
 }
 
@@ -673,17 +607,16 @@ const BUILTIN_SEARCH: RestToolConfig = {
     id: "builtin_search",
     name: "搜索",
     description: "搜索互联网获取最新信息",
-    endpoint: "https://api.deepseek.com/v1/tools/search",
+    endpoint: "https://api.tavily.com/search",
     method: "POST",
     parameterSchema: JSON.stringify({
         type: "object",
         properties: {
             query: { type: "string", description: "搜索关键词" },
         },
-        required: ["query"],
     }),
-    fixedParams: { provider: "deepseek", api_key: "" },
-    directFetch: false,
+    fixedParams: { api_key: "" },  // 用户需在设置中填入 Tavily API Key
+    directFetch: true,
     enabled: false,
     builtIn: true,
     createdAt: 0,
@@ -698,7 +631,7 @@ const BUILTIN_REST_TOOLS: RestToolConfig[] = [
 
 function mergeBuiltinRestTool(existing: RestToolConfig | undefined, builtin: RestToolConfig): RestToolConfig {
     if (!existing) return builtin;
-    const merged: RestToolConfig = {
+    return {
         ...builtin,
         ...existing,
         id: builtin.id,
@@ -706,22 +639,6 @@ function mergeBuiltinRestTool(existing: RestToolConfig | undefined, builtin: Res
         createdBy: existing.createdBy || builtin.createdBy,
         createdAt: existing.createdAt ?? builtin.createdAt,
         updatedAt: existing.updatedAt ?? builtin.updatedAt,
-    };
-    if (builtin.id !== "builtin_search") return merged;
-
-    const fixedParams = { ...(builtin.fixedParams || {}), ...(existing.fixedParams || {}) };
-    // Existing installations with a saved key but no provider were using Tavily; preserve that setup.
-    // New installations default to DeepSeek Search. All other known providers are kept as-is.
-    const storedProvider = existing.fixedParams?.provider;
-    const provider: SearchProviderId = SEARCH_PROVIDERS.some(item => item.id === storedProvider)
-        ? storedProvider as SearchProviderId
-        : (String(existing.fixedParams?.api_key || "").trim() ? "tavily" : "deepseek");
-    return {
-        ...merged,
-        endpoint: searchEndpoint(provider, String(existing.fixedParams?.base_url || "")),
-        method: provider === "brave" || provider === "searxng" ? "GET" : "POST",
-        directFetch: false,
-        fixedParams: { ...fixedParams, provider },
     };
 }
 

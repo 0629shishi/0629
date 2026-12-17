@@ -1,3 +1,6 @@
+import { sharedCalendar, calendarDate, calendarStream, splitCalendarReply } from "./memory-calendar";
+import { groupListeningRoomPrompt, CHARACTER_LISTENING_INVITE_PROTOCOL } from "./listen-together";
+import { MUSIC_LISTENING_INSTRUCTION } from "./music-listening";
 // lib/group-chat-engine.ts
 // Group chat engine: single API call for all characters.
 
@@ -5,6 +8,7 @@ import { ChatSession, ChatMessage, loadChatAppSettings, createResponseBatchId, c
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
+import { videoCallActionInstruction } from "./call-action-text";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
 import { runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
@@ -49,8 +53,9 @@ import {
     loadPresets,
     loadWorldBooks,
     loadRegexes,
-    resolveUserIdentity,
 } from "./settings-storage";
+import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { buildChineseThinkingPrompt, resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "./chinese-thinking-prompt";
 import {
     assembleGroupPromptPayload,
     formatRichMediaForHistory,
@@ -68,13 +73,13 @@ import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
-import { prepareShortTermContext, prepareGroupShortTermContext } from "./short-term-assembler";
+import { loadNativeTimelineAsync, prepareShortTermContext, prepareGroupShortTermContext, type NativeTimelineEntry } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { getCustomStickerExample, loadCustomStickers } from "./custom-sticker-storage";
 import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-directives";
 import { findEnabledToolForSchema, getEnabledTools } from "./tool-storage";
 import { formatToolsForPrompt, formatGroupToolsForPrompt, formatToolSchema } from "./tool-prompt";
-import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults, resolveToolCallDisplayName, type ToolCall } from "./tool-executor";
+import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults, type ToolCall } from "./tool-executor";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
 import { buildGroupRosterMacro } from "./group-admin";
 import { parseOfflineResponse, extractThinkingTag, type ParsedOfflineResponse } from "./chat-offline-storage";
@@ -292,7 +297,8 @@ async function buildGroupChatPromptMessages(
     session: ChatSession,
     history: ChatMessage[],
     options?: GroupChatPromptBuildOptions,
-): Promise<{ llmMessages: LLMMessage[]; config: ApiConfig; preset: PresetConfig | null; regexes: RegexConfig[]; nameToId: Map<string, string>; memberNames: string[]; enabledTools: import("./tool-storage").EnabledTool[]; userName: string; appTags: string[] }> {
+): Promise<{ llmMessages: LLMMessage[]; config: ApiConfig; preset: PresetConfig | null; regexes: RegexConfig[]; calendar?: ReturnType<typeof sharedCalendar>; calendarInput?: ChatMessage; nameToId: Map<string, string>; memberNames: string[]; enabledTools: import("./tool-storage").EnabledTool[]; userName: string; appTags: string[] }> {
+    session = loadChatSessions().find(item => item.id === session.id) ?? session;
     const chars = loadCharacters();
     const charMap = new Map(chars.map(c => [c.id, c]));
     const participantIds = session.participantIds || [];
@@ -319,7 +325,7 @@ async function buildGroupChatPromptMessages(
         ? []
         : (activeSlot.regexIds || []).map(id => allRegexes.find(r => r.id === id)).filter(Boolean) as typeof allRegexes;
 
-    const userIdentity = resolveUserIdentity(undefined, "group_chat");
+    const userIdentity = resolveChatAccountUserIdentity(session.chatAccountId, undefined, "group_chat");
     const userName = userIdentity?.name ?? "用户";
     const baseAppTags = options?.appTags ?? ["group_chat", "text"];
     // 围观群：追加 spectator tag 激活围观语境条目（tags 子集过滤，老条目不受影响）。
@@ -328,12 +334,17 @@ async function buildGroupChatPromptMessages(
         ? [...baseAppTags, "spectator"]
         : baseAppTags;
     const isOfflineMode = activeAppTags.includes("offline");
+    const chineseThinking = resolveChineseThinkingPrompt(session, loadChatAppSettings());
+    const chineseThinkingEnabled = chineseThinking.enabled && !isOfflineMode && !promptProfile
+        && activeAppTags.includes("group_chat");
+    preset = withChineseThinkingPrompt(preset, chineseThinkingEnabled);
 
     const memConfig = loadMemoryConfig();
     const allWorldBooks = loadWorldBooks();
 
     const now = new Date();
     const memberTimeContexts: Record<string, ReturnType<typeof buildCharacterTimeContext>> = {};
+    const timelines = new Map<string, NativeTimelineEntry[]>();
     const memberDataPromises = participantIds.map(async (charId): Promise<GroupMemberData | null> => {
         const character = charMap.get(charId);
         if (!character) return null;
@@ -345,10 +356,18 @@ async function buildGroupChatPromptMessages(
         const worldBooks = promptProfile?.enableWorldBooks === false
             ? []
             : (charSlot.worldBookIds || []).map(id => allWorldBooks.find(w => w.id === id)).filter(Boolean) as typeof allWorldBooks;
+        const timeline = await loadNativeTimelineAsync(charId, {
+            appId: "group_chat", userName,
+            excludeOfflineSessionId: options?.excludeOfflineSessionId,
+            promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
+        });
+        timelines.set(charId, timeline);
         const { wbActivationContext } = prepareShortTermContext(charId, "group_chat", {
+            timeline,
             userName,
             excludeGroupSessionId: isOfflineMode ? undefined : session.id,
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
+            chatAccountId: session.chatAccountId || null,
             promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
         });
         let coreMemories = "", longTermMemories = "";
@@ -392,10 +411,12 @@ async function buildGroupChatPromptMessages(
         wbActivationContext,
         unifiedRecentItems,
     } = prepareGroupShortTermContext(participantIds, annotatedHistory, {
+        timelines,
         userName,
         excludeGroupSessionId: isOfflineMode ? undefined : session.id,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         includeNativeToolHistory: usesNativeActions,
+        chatAccountId: session.chatAccountId || null,
         promptTimestampOptions: groupPromptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(
@@ -493,6 +514,18 @@ async function buildGroupChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    if (!isOfflineMode) {
+        llmMessages.push({role: "system", content: CHARACTER_LISTENING_INVITE_PROTOCOL + "\n" + MUSIC_LISTENING_INSTRUCTION});
+        const listening = groupListeningRoomPrompt(session.id, participantIds);
+        if (listening) llmMessages.push({role: "system", content: listening});
+    }
+
+    if (chineseThinkingEnabled) {
+        llmMessages.push({ role: "system", content: buildChineseThinkingPrompt(
+            userName, preset?.online_thinking_tag?.trim() || "thinking", memberNames,
+            chineseThinking.length,
+        ) });
+    }
     if (promptProfile?.output === "plain_text") {
         llmMessages.push({
             role: "system",
@@ -504,9 +537,17 @@ async function buildGroupChatPromptMessages(
             content: "本次自定义 APP AI 任务只输出严格 JSON。不要输出 Markdown 代码块、解释文字或聊天富媒体指令。",
         });
     }
+    if (!isOfflineMode && activeAppTags.includes("video")) {
+        llmMessages.push({ role: "system", content: videoCallActionInstruction(session.videoCallActions === true) });
+    }
     appendEmptyGenerateGuardMessage(llmMessages, config, history);
 
-    return { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags: activeAppTags };
+    const calendarInput = !isOfflineMode && !promptProfile && !session.isSpectator && activeAppTags.includes("group_chat")
+        ? [...history].reverse().find(m=>m.role==="user" && m.sessionId===session.id) : undefined;
+    const calendar = calendarInput ? sharedCalendar(members.map(m=>m.character), userIdentity?.id, "group",
+        calendarInput.content, calendarDate(calendarInput.createdAt)) : undefined;
+    if(calendar?.prompt) llmMessages.push({role:"system",content:calendar.prompt,_debugMeta:{marker:"calendar_write"}});
+    return { calendar, calendarInput, llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags: activeAppTags };
 }
 
 function nativeGroupToolCallToTextCall(call: LlmToolCall, bundle: NativeChatToolBundle): ToolCall {
@@ -660,7 +701,7 @@ async function runNativeGroupToolLoop(params: {
         ].map(name => name?.trim()).filter(Boolean))].join("、") || "未标注角色";
         const displayedActionNames = [
             ...loaderCalls.map(item => `展开「${item.loader.label}」动作说明`),
-            ...realNativeCalls.map(call => nativeBundle.displayNameMap.get(call.name) || nativeBundle.nameMap.get(call.name) || resolveToolCallDisplayName(call.name, { appId: "group_chat", sourceEngine: "group_chat" })),
+            ...realNativeCalls.map(call => nativeBundle.displayNameMap.get(call.name) || nativeBundle.nameMap.get(call.name) || call.name),
         ];
         if (displayedActionNames.length > 0) callbacks?.onToolNotice?.(`${actorNames}正在${displayedActionNames.join("、")}...`);
 
@@ -799,12 +840,13 @@ export async function generateGroupChatCompletion(
     callbacks?: ChatCompletionCallbacks,
     options?: GroupChatPromptBuildOptions & { signal?: AbortSignal; skipMemorySummarization?: boolean },
 ): Promise<{ characterId: string; characterName: string; responseText: string }[]> {
-    const { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(session, history, {
+    const { calendar, calendarInput, llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(session, history, {
         appTags: options?.appTags,
         disableTools: options?.disableTools,
         promptProfile: options?.promptProfile,
         apiConfigId: options?.apiConfigId,
     });
+    if(calendar?.prompt && callbacks?.onStreamDelta) callbacks={...callbacks,onStreamDelta:calendarStream(callbacks.onStreamDelta)};
     const chars = loadCharacters();
     const participantIds = session.participantIds || [];
 
@@ -898,7 +940,7 @@ export async function generateGroupChatCompletion(
         // Push text to UI immediately before tool execution (parse per-character for proper avatar/name)
         if (callbacks?.onTextPart) {
             throwIfAborted(options?.signal);
-            const intermediateResults = parseGroupChatResponse(filteredOutput, nameToId);
+            const intermediateResults = parseGroupChatResponse(splitCalendarReply(filteredOutput).text, nameToId);
             const responseRoundId = createResponseRoundId();
             const editableResponseText = buildEditableGroupRoundText(intermediateResults);
             for (const r of intermediateResults) {
@@ -965,7 +1007,7 @@ export async function generateGroupChatCompletion(
         // Handle [执行动作:xxx({...})]
         if (toolCalls.length > 0) {
             const actorNames = [...new Set(toolCalls.map(t => t.actor?.trim()).filter(Boolean))].join("、") || "未标注角色";
-            callbacks?.onToolNotice?.(`${actorNames}正在${toolCalls.map(t => resolveToolCallDisplayName(t.name, { appId: "group_chat", sourceEngine: "group_chat" })).join("、")}...`);
+            callbacks?.onToolNotice?.(`${actorNames}正在${toolCalls.map(t => t.name).join("、")}...`);
 
             let results: Awaited<ReturnType<typeof executeToolCalls>>;
             try {
@@ -1061,7 +1103,10 @@ export async function generateGroupChatCompletion(
 
     // Parse final output into per-character results
     throwIfAborted(options?.signal);
-    const parsed = parseGroupChatResponse(finalRawOutput, nameToId);
+    const result = splitCalendarReply(finalRawOutput);
+    const parsed = parseGroupChatResponse(result.text, nameToId);
+    if(parsed.length && calendarInput && calendar?.prompt && result.actions.length)
+        void calendar.write(calendarInput.id,result.actions).catch(console.warn);
 
     const finalResults: typeof parsed = [];
     for (const r of parsed) {

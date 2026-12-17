@@ -1,5 +1,5 @@
-import { DOCK_DEFAULT, ICONS, PAGE_1_DEFAULT, PAGE_2_DEFAULT, PAGE_3_DEFAULT, PAGE_4_DEFAULT, type DesktopIconId, type IconId, type IconPosition } from "@/lib/desktop-config";
-import { isCustomAppIconId } from "@/lib/custom-app-types";
+import { DOCK_DEFAULT, ICONS, PAGE_1_DEFAULT, PAGE_2_DEFAULT, PAGE_3_DEFAULT, toMixSessionIconId, type DesktopIconId, type IconId, type IconPosition } from "@/lib/desktop-config";
+import { loadMixSessionIds } from "@/lib/mixology/storage";
 import { loadInstalledCustomApps } from "@/lib/custom-app-storage";
 import { GRID_COLS, GRID_ROWS, WIDGET_SIZE_CELLS, type WidgetInstance } from "@/lib/widget-types";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
@@ -52,10 +52,15 @@ function getInstalledCustomIconIds(): Set<string> {
   return new Set(loadInstalledCustomApps().map(app => `custom_app:${app.id}`));
 }
 
-function migrateLegacyDesktopIconId(id: string, customIconIds = getInstalledCustomIconIds()): DesktopIconId | null {
+export function getAdditionalDesktopIconIds(): Set<string> {
+  return new Set([...getInstalledCustomIconIds(), ...loadMixSessionIds().map(toMixSessionIconId)]);
+}
+
+export function migrateLegacyDesktopIconId(id: string, additionalIconIds = getAdditionalDesktopIconIds()): DesktopIconId | null {
+  if (id === "weibo") return "game";
   if (id === "forum") return "cocreate";
   if (id === "fortune") return "interview_magazine";
-  if (isCustomAppIconId(id) && customIconIds.has(id)) return id;
+  if (additionalIconIds.has(id)) return id as DesktopIconId;
   return id in ICONS ? id as IconId : null;
 }
 
@@ -109,28 +114,20 @@ export function createDefaultDesktopIconLayout(_widgets: WidgetInstance[] = []):
       row: 5 + Math.floor(i / GRID_COLS),
       col: (i % GRID_COLS) + 1,
     })),
-    // 第三页：工具类应用仍放在右半区，左半边可留给组件
+    // 第三页：右半边 2×2（第 4~5 行、第 3~4 列），左半边留给日历组件
     page3: PAGE_3_DEFAULT.map((id, i) => ({
       id,
       row: 4 + Math.floor(i / 2),
       col: 3 + (i % 2),
     })),
-    // 第四页：新生活应用独立成页，留出足够间距，不与旧图标/桌面组件重叠
-    page4: PAGE_4_DEFAULT.map((id, i) => ({
-      id,
-      row: 3 + Math.floor(i / 2),
-      col: 2 + (i % 2),
-    })),
   } as DesktopIconLayout;
 }
 
-function normalizePage(raw: unknown, folderIds?: Set<string>): IconPosition[] {
+function normalizePage(raw: unknown, additionalIconIds: Set<string>, folderIds?: Set<string>): IconPosition[] {
   if (!Array.isArray(raw)) {
     return [];
   }
 
-  const knownIcons = new Set<string>(Object.keys(ICONS));
-  const customIconIds = getInstalledCustomIconIds();
   const seenIds = new Set<DesktopIconId>();
   const seenCells = new Set<string>();
   const result: IconPosition[] = [];
@@ -146,10 +143,9 @@ function normalizePage(raw: unknown, folderIds?: Set<string>): IconPosition[] {
     }
     // 文件夹 tile：随附文件夹表的调用方（主题包导出/导入）显式放行，
     // 否则照旧丢弃——没有成员表的 folder tile 是空壳
-    const migratedId = folderIds?.has(id) ? (id as DesktopIconId) : migrateLegacyDesktopIconId(id, customIconIds);
+    const migratedId = folderIds?.has(id) ? (id as DesktopIconId) : migrateLegacyDesktopIconId(id, additionalIconIds);
     if (
       !migratedId
-      || (!knownIcons.has(migratedId) && !customIconIds.has(migratedId) && !folderIds?.has(migratedId))
       || row < 1
       || row > GRID_ROWS
       || col < 1
@@ -179,8 +175,9 @@ export function normalizeDesktopIconLayout(raw: unknown, folderIds?: Set<string>
 
   const candidate = raw as Record<string, unknown>;
   const normalized = {} as DesktopIconLayout;
+  const additionalIconIds = getAdditionalDesktopIconIds();
   for (const pageKey of getDesktopPageKeys(candidate)) {
-    normalized[pageKey] = normalizePage(candidate[pageKey], folderIds);
+    normalized[pageKey] = normalizePage(candidate[pageKey], additionalIconIds, folderIds);
   }
   return normalized;
 }
@@ -249,8 +246,7 @@ export type DesktopFolderMap = Record<string, DesktopFolder>;
 /** 校验并去重文件夹表：只保留已知/已安装的成员图标（文件夹不可嵌套） */
 export function normalizeDesktopFolders(raw: unknown): DesktopFolderMap {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const knownIcons = new Set<string>(Object.keys(ICONS));
-  const customIconIds = getInstalledCustomIconIds();
+  const additionalIconIds = getAdditionalDesktopIconIds();
   const seen = new Set<string>();
   const result: DesktopFolderMap = {};
   for (const [folderId, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -260,8 +256,8 @@ export function normalizeDesktopFolders(raw: unknown): DesktopFolderMap {
     const members: DesktopIconId[] = [];
     for (const item of icons) {
       if (typeof item !== "string" || item.startsWith("folder:")) continue;
-      const migratedId = migrateLegacyDesktopIconId(item, customIconIds);
-      if (!migratedId || (!knownIcons.has(migratedId) && !customIconIds.has(migratedId))) continue;
+      const migratedId = migrateLegacyDesktopIconId(item, additionalIconIds);
+      if (!migratedId) continue;
       if (seen.has(migratedId) || members.includes(migratedId)) continue;
       seen.add(migratedId);
       members.push(migratedId);
@@ -298,8 +294,7 @@ export function normalizeDock(raw: unknown): DesktopIconId[] {
   if (!Array.isArray(raw)) {
     return [];
   }
-  const knownIcons = new Set<string>(Object.keys(ICONS));
-  const customIconIds = getInstalledCustomIconIds();
+  const additionalIconIds = getAdditionalDesktopIconIds();
   const seen = new Set<DesktopIconId>();
   const result: DesktopIconId[] = [];
 
@@ -307,10 +302,9 @@ export function normalizeDock(raw: unknown): DesktopIconId[] {
     if (typeof item !== "string") {
       continue;
     }
-    const migratedId = migrateLegacyDesktopIconId(item, customIconIds);
+    const migratedId = migrateLegacyDesktopIconId(item, additionalIconIds);
     if (
       !migratedId
-      || (!knownIcons.has(migratedId) && !customIconIds.has(migratedId))
       || seen.has(migratedId)
     ) {
       continue;

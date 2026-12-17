@@ -2,6 +2,7 @@ import type { CustomAppIconId } from "@/lib/custom-app-types";
 
 export type IconId =
   | "chat"
+  | "favorites"
   | "diary"
   | "music"
   | "reading"
@@ -16,6 +17,7 @@ export type IconId =
   | "calendar"
   | "interview_magazine"
   | "vnmode"
+  | "facing"
   | "mapmode"
   | "vnplay"
   | "vnchapters"
@@ -29,18 +31,7 @@ export type IconId =
   | "worldbuilder"
   | "realitybridge"
   | "qa"
-  | "mixology"
-  | "life"
-  | "archive"
-  | "memo"
-  | "photowall"
-  | "watchtogether"
-  | "callstats"
-  | "heartcraft"
-  | "focuscompanion"
-  | "wallet"
-  | "anonymous_qa"
-;
+  | "mixology";
 
 // 桌面文件夹：以 folder: 前缀的 id 伪装成图标占一个格子参与拖拽/换页，
 // 内容（名字 + 成员图标）另存 DesktopFolderMap。文件夹不允许进 dock。
@@ -54,7 +45,17 @@ export function createFolderIconId(): FolderIconId {
   return `folder:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export type DesktopIconId = IconId | CustomAppIconId | FolderIconId;
+export type MixSessionIconId = `mix_session:${string}`;
+
+export function toMixSessionIconId(sessionId: string): MixSessionIconId {
+  return `mix_session:${sessionId}`;
+}
+
+export function mixSessionIdFromIconId(id: string): string | null {
+  return id.startsWith("mix_session:") ? id.slice("mix_session:".length) || null : null;
+}
+
+export type DesktopIconId = IconId | CustomAppIconId | FolderIconId | MixSessionIconId;
 
 export type IconPosition = { id: DesktopIconId; row: number; col: number };
 
@@ -66,7 +67,7 @@ export type IconMeta = {
   path?: string;
 };
 
-export const PAGE_1_DEFAULT: IconId[] = ["chat", "diary", "music", "calendar", "checkphone", "shopping", "reading", "interview_magazine"];
+export const PAGE_1_DEFAULT: IconId[] = ["chat", "favorites", "diary", "music", "calendar", "checkphone", "shopping", "reading", "interview_magazine"];
 
 export const PAGE_2_DEFAULT: IconId[] = [
   "cocreate",
@@ -76,17 +77,18 @@ export const PAGE_2_DEFAULT: IconId[] = [
   "dwelling",
   "story",
   "vnmode",
+  "facing",
   "mapmode"
 ];
 
-// 第三页放系统/工具类应用；生活、档案、照片墙、一起看单独放到第四页，避免与已有图标/组件抢位置。
-export const PAGE_3_DEFAULT: IconId[] = ["worldbuilder", "qa", "resource_hub", "realitybridge", "mixology", "heartcraft", "focuscompanion", "wallet", "anonymous_qa"];
-export const PAGE_4_DEFAULT: IconId[] = ["life", "archive", "memo", "photowall", "watchtogether", "callstats"];
+// 第三页默认图标：右半边 2×2 排布（左半边留给日历组件），位置见 createDefaultDesktopIconLayout
+export const PAGE_3_DEFAULT: IconId[] = ["worldbuilder", "qa", "resource_hub", "realitybridge", "mixology"];
 
 export const DOCK_DEFAULT: IconId[] = ["settings", "theme", "resources", "characters"];
 
 export const ICONS: Record<IconId, IconMeta> = {
   chat: { id: "chat", label: "\u804a\u5929", tone: "var(--c-icon-green)", placeholder: false },
+  favorites: { id: "favorites", label: "收藏", tone: "var(--c-icon-amber)", placeholder: false },
   diary: { id: "diary", label: "手记", tone: "var(--c-icon-violet)", placeholder: false },
   music: { id: "music", label: "\u97F3\u4E50", tone: "var(--c-icon-coral)", placeholder: false },
   reading: { id: "reading", label: "\u9605\u8BFB", tone: "var(--c-icon-amber)", placeholder: false },
@@ -110,13 +112,14 @@ export const ICONS: Record<IconId, IconMeta> = {
   shopping: { id: "shopping", label: "\u8D2D\u7269", tone: "var(--c-icon-amber)", placeholder: false },
   calendar: { id: "calendar", label: "\u65E5\u5386", tone: "var(--c-icon-rose)", placeholder: true },
   interview_magazine: { id: "interview_magazine", label: "在场", tone: "var(--c-icon-lilac)", placeholder: false },
+  facing: { id: "facing", label: "面对面", tone: "var(--c-icon-lilac)", placeholder: false },
   vnmode: { id: "vnmode", label: "漫卷", tone: "var(--c-icon-rose)", placeholder: false },
   mapmode: { id: "mapmode", label: "冒险", tone: "var(--c-icon-amber)", placeholder: false },
   vnplay: { id: "vnplay", label: "漫卷播放", tone: "var(--c-icon-rose)", placeholder: true },
   vnchapters: { id: "vnchapters", label: "章节", tone: "var(--c-icon-rose)", placeholder: true },
   moments: { id: "moments", label: "\u670B\u53CB\u5708", tone: "var(--c-icon-lilac)", placeholder: false },
   group_chat: { id: "group_chat", label: "\u7FA4\u804A", tone: "var(--c-icon-teal)", placeholder: false },
-  realitybridge: { id: "realitybridge", label: "现实桥", tone: "var(--c-icon-teal)", placeholder: false },
+  realitybridge: { id: "realitybridge", label: "iOS现实桥", tone: "var(--c-icon-teal)", placeholder: false },
   settings: { id: "settings", label: "设置", tone: "var(--c-icon-slate)", placeholder: false },
   theme: { id: "theme", label: "\u4E3B\u9898", tone: "var(--c-icon-violet)", placeholder: true },
   resources: { id: "resources", label: "\u8D44\u6E90\u5E93", tone: "var(--c-icon-teal)", placeholder: false },
@@ -137,14 +140,4 @@ export const ICONS: Record<IconId, IconMeta> = {
   },
   qa: { id: "qa", label: "工坊", tone: "var(--c-icon-qa, #4a505c99)", placeholder: false },
   mixology: { id: "mixology", label: "独家特调", tone: "var(--c-icon-violet)", placeholder: false },
-  life: { id: "life", label: "生活", tone: "var(--c-icon-rose)", placeholder: false },
-  archive: { id: "archive", label: "媒体档案", tone: "var(--c-icon-teal)", placeholder: false },
-  memo: { id: "memo", label: "备忘录", tone: "var(--c-icon-amber)", placeholder: false },
-  photowall: { id: "photowall", label: "照片墙", tone: "var(--c-icon-rose)", placeholder: false },
-  watchtogether: { id: "watchtogether", label: "一起看", tone: "var(--c-icon-sage, #7e8b78)", placeholder: false },
-  callstats: { id: "callstats", label: "通话统计", tone: "var(--c-icon-teal)", placeholder: false },
-  heartcraft: { id: "heartcraft", label: "心意手作", tone: "var(--c-icon-rose)", placeholder: false },
-  focuscompanion: { id: "focuscompanion", label: "专注", tone: "var(--c-icon-green)", placeholder: false },
-  wallet: { id: "wallet", label: "钱包", tone: "var(--c-icon-amber)", placeholder: false },
-  anonymous_qa: { id: "anonymous_qa", label: "匿名提问箱", tone: "var(--c-icon-lilac)", placeholder: false },
 };

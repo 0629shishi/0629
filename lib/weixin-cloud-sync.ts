@@ -239,14 +239,6 @@ export type WeixinCloudRuntimeIndex = {
   packages: WeixinCloudRuntimeIndexItem[];
 };
 
-// Runtime packages change only on explicit deployment/config sync, not on each
-// incoming WeChat message. Cache the index for one minute so the 8-second message
-// poll does not issue a redundant Storage GET every cycle (especially costly when
-// no index has been deployed yet and Storage answers 400).
-const RUNTIME_INDEX_CACHE_TTL_MS = 60_000;
-let runtimeIndexCache: { key: string; value: WeixinCloudRuntimeIndex; expiresAt: number } | null = null;
-
-
 export type WeixinCloudSyncResult = {
   path: string;
   bytes: number;
@@ -1085,6 +1077,7 @@ async function buildWeixinCloudPromptContext(params: {
     {
       history: params.messages,
       includeNativeToolHistory: usesNativeActions,
+      chatAccountId: params.session.chatAccountId || null,
       timeAware: params.chatAppSettings.timeAware,
     },
   );
@@ -2156,31 +2149,20 @@ async function loadRuntimeIndex(config: CloudBackupConfig): Promise<WeixinCloudR
     updatedAt: new Date(0).toISOString(),
     packages: [],
   };
-  const key = normalizeBackupUrl(config.url);
-  const now = Date.now();
-  if (runtimeIndexCache?.key === key && runtimeIndexCache.expiresAt > now) {
-    return runtimeIndexCache.value;
-  }
   const blob = await getObject(config, WEIXIN_CLOUD_INDEX_PATH).catch(() => null);
-  let value = fallback;
-  if (blob) {
-    try {
-      const parsed = JSON.parse(await blob.text()) as Partial<WeixinCloudRuntimeIndex>;
-      if (parsed.format === "ai-phone-weixin-cloud-index" && Array.isArray(parsed.packages)) {
-        value = {
-          format: "ai-phone-weixin-cloud-index",
-          version: 1,
-          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : fallback.updatedAt,
-          packages: parsed.packages.filter(isRuntimeIndexItem),
-        };
-      }
-    } catch {
-      // Cache the empty fallback briefly too; malformed/missing index must not be
-      // fetched again on every message-poll tick.
-    }
+  if (!blob) return fallback;
+  try {
+    const parsed = JSON.parse(await blob.text()) as Partial<WeixinCloudRuntimeIndex>;
+    if (parsed.format !== "ai-phone-weixin-cloud-index" || !Array.isArray(parsed.packages)) return fallback;
+    return {
+      format: "ai-phone-weixin-cloud-index",
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : fallback.updatedAt,
+      packages: parsed.packages.filter(isRuntimeIndexItem),
+    };
+  } catch {
+    return fallback;
   }
-  runtimeIndexCache = { key, value, expiresAt: now + RUNTIME_INDEX_CACHE_TTL_MS };
-  return value;
 }
 
 async function updateRuntimeIndex(config: CloudBackupConfig, item: WeixinCloudRuntimeIndexItem): Promise<void> {
@@ -2191,7 +2173,6 @@ async function updateRuntimeIndex(config: CloudBackupConfig, item: WeixinCloudRu
     packages: [item],
   };
   await putObject(config, WEIXIN_CLOUD_INDEX_PATH, JSON.stringify(next, null, 2), "application/json");
-  runtimeIndexCache = { key: normalizeBackupUrl(config.url), value: next, expiresAt: Date.now() + RUNTIME_INDEX_CACHE_TTL_MS };
 }
 
 function getActiveWeixinCloudBots(): WeixinBotConfig[] {

@@ -1,5 +1,7 @@
 // lib/llm-prompt-assembler.ts
 
+import { listeningRoomPrompt, CHARACTER_LISTENING_INVITE_PROTOCOL } from "./listen-together";
+import { MUSIC_LISTENING_INSTRUCTION } from "./music-listening";
 import { Character } from "./character-types";
 import { ChatMessage } from "./chat-storage";
 import type { StateValue } from "./chat-storage";
@@ -54,11 +56,6 @@ export interface AssemblerInput {
     appTags?: string[];
     featureFilterEnabled?: boolean;
     nativeToolHistory?: boolean;
-    /**
-     * 会话自己的聊天历史必须进请求，不看预设里有没有开启「短期记忆 / 聊天历史」标记。
-     * 给剧情这类「没有历史就无法继续」的应用用；其他应用保持默认。
-     */
-    alwaysInjectHistory?: boolean;
     initialStateValues?: StateValue[];
     followUpCount?: number;
     followUpDelay?: number;
@@ -105,8 +102,10 @@ export interface AssemblerInput {
     phoneAppLabel?: string;
     phoneSnapshotSummary?: string;
     phoneLastRefreshAt?: string;
-    characterRelations?: string;          // formatted world-group relationship marker
-    dwellingContext?: string;               // formatted dwelling layout snapshot for cross-app reference
+    /** null = explicitly disable the automatic relationship lookup (used by isolated story branches). */
+    characterRelations?: string | null;   // formatted world-group relationship marker
+    /** null = explicitly disable the automatic dwelling lookup (used by isolated story branches). */
+    dwellingContext?: string | null;      // formatted dwelling layout snapshot for cross-app reference
     dwellingRoom?: string;
     dwellingFurniture?: string;
     dwellingItem?: string;
@@ -418,8 +417,8 @@ function getMarkerContent(
     longTermMemories?: string,
     regexGroups?: RegexConfig[],
     regexCtx?: RegexContext,
-    characterRelations?: string,
-    dwellingContext?: string,
+    characterRelations?: string | null,
+    dwellingContext?: string | null,
 ): string | null {
     switch (identifier) {
         case "charDescription":
@@ -445,10 +444,12 @@ function getMarkerContent(
         case "memoryLongTerm":
             return longTermMemories?.trim() || null;
         case "characterRelations": {
+            if (characterRelations === null) return null;
             const relations = characterRelations?.trim() || formatCharacterRelationsForPrompt(character.id).trim();
             return relations || null;
         }
         case "dwellingContext": {
+            if (dwellingContext === null) return null;
             if (dwellingContext?.trim()) return dwellingContext;
             // Auto-load from in-memory cache if not explicitly provided
             const cached = readDwellingLayoutCache(character.id);
@@ -890,11 +891,17 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const historyMarkerPrompt = preset
         ? preset.prompts.find(p => p.marker && (p.identifier === "shortTermMemory" || p.identifier === "chatHistory"))
         : undefined;
-    // 预设显式关闭 shortTermMemory/chatHistory 时不注入；但空预设/自定义预设里
-    // 根本没有这个标记时必须保留历史兜底，否则角色看不到用户的任何消息。
-    const historyInjectionEnabled = input.alwaysInjectHistory === true || !preset
-        || !historyMarkerPrompt
-        || isPromptEnabled(historyMarkerPrompt, preset.prompt_order);
+    // 条目存在且开启才注入；条目被关闭或预设中没有该条目都不注入（没有就没有）。
+    // 仅在完全未选择预设时保持注入兜底。
+    const historyInjectionEnabled = !preset
+        || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
+    // Only suppress a repeated summary when it is actually in an enabled prompt block.
+    // Keep the calendar date and leave stored memories untouched.
+    const calendarLine = (text:string) => text.split("\n").map(line=>{
+        const match=line.match(/^(?:重要经历索引 )?(\d{4}-\d\d-\d\d) (.{5,})$/);
+        if(!match || !blocks.some(block=>typeof block.text==="string" && block.text.includes(match[2])))return line;
+        return match[1]+" "+match[2].slice(0,4)+"…（见上文记忆）";
+    }).join("\n");
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
 
     if (!historyInjectionEnabled) {
@@ -902,7 +909,8 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     } else if (useChronologicalShortTerm) {
         pushChronologicalShortTermBlocks({
             blocks,
-            items: input.unifiedRecentItems!,
+            items: input.unifiedRecentItems!.map(item=>item.kind==="event"&&item.sourceTag==="memory_calendar"
+                ? {...item,text:calendarLine(item.text)}:item),
             history,
             resolvedUserName,
             characterName: character.name,
@@ -913,7 +921,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         });
     } else if (preset) {
         // Wrap chat history section in XML tags with per-feature recent blocks
-        const rb = input.recentBlocks ?? [];
+        const rb = (input.recentBlocks ?? []).map(b=>b.tag==="memory_calendar"?{...b,content:calendarLine(b.content)}:b);
         const lastBlock = rb.length > 0 ? rb[rb.length - 1] : null;
         // The last block wraps history (if it has empty content); others are complete blocks
         const historyWrapperTag = lastBlock && !lastBlock.content ? lastBlock.tag : null;
@@ -1086,21 +1094,11 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                !finalPayload[finalPayload.length - 1].toolCalls?.length &&
                finalPayload[finalPayload.length - 1].role !== "tool");
 
-        // 防御性校验：只放行真正合法的图片地址。
-        //
-        // 为什么必须有它：用户清理媒体库（或换设备导档）之后，历史里的图片消息会留下
-        // 一个读不出来的引用——media-store://… 指向的 blob 已经不在了。把它原样塞进请求，
-        // 会让**整个请求**被 API 拒绝：
-        //   API Error 400: Unsupported image_url format
-        // 表现是「整个会话突然发不出消息」，而用户完全想不到跟自己删图有关（实测反馈）。
-        // 宁可这一轮少送一张图，也不能让会话哑火。
-        const imageUrlForApi = typeof b.imageUrl === "string" ? b.imageUrl.trim() : "";
-        const usableImageUrl = /^data:image\//i.test(imageUrlForApi) || /^https?:\/\//i.test(imageUrlForApi);
-        if (usableImageUrl) {
+        if (b.imageUrl) {
             // Vision message: build multi-part content with image (never merged)
             const parts: LLMContentPart[] = [];
             if (processedText) parts.push({ type: "text", text: processedText });
-            parts.push({ type: "image_url", image_url: { url: imageUrlForApi, detail: "low" } });
+            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: "low" } });
             finalPayload.push({
                 role: b.role,
                 content: parts,
@@ -1153,6 +1151,17 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         }
     }
 
+    if (appId === "chat" && activeTags.includes("text") && history.at(-1)?.sessionId) {
+        finalPayload.push({ role: "system", content: CHARACTER_LISTENING_INVITE_PROTOCOL, _debugMeta: { marker: "character_listening_invite" } });
+    }
+    const together = appId === "chat" ? (typeof listeningRoomPrompt === "function" ? listeningRoomPrompt(character.id, history.at(-1)?.sessionId) : "") : "";
+    if (together || history.some(message => message.listeningContext || message.mediaType === "music_share" || message.mediaType === "music")) {
+        finalPayload.push({ role: "system", content: MUSIC_LISTENING_INSTRUCTION, _debugMeta: { marker: "music_listening" } });
+    }
+    if (appId === "chat" && together) {
+        finalPayload.push({ role: "system", content: together, _debugMeta: { marker: "listen_together" } });
+    }
+
     return finalPayload;
 }
 
@@ -1182,17 +1191,23 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
                 ? `[礼物:${giftName}:${d.recipientName}]`
                 : `[礼物:${giftName}]`;
         }
+        case "listening_invite": {
+            const invite = d?.listeningInvite;
+            const songDesc = invite?.title ? `《${invite.title}》${invite.artist ? " · " + invite.artist : ""}` : "";
+            const actionDesc = invite?.response === "accepted" ? "已接受" : invite?.response === "declined" ? "已婉拒" : "等待回应";
+            return `[一起听邀请${songDesc ? ":" + songDesc : ""} (${actionDesc})]`;
+        }
         case "payment_request":
-            return formatShoppingPaymentRequestHistory({
-                amount: d?.amount,
-                amountLabel: d?.paymentRequestAmountLabel,
-                items: d?.paymentRequestItems,
-                itemsText: d?.paymentRequestItemsText,
-            });
+            return typeof formatShoppingPaymentRequestHistory === "function"
+                ? formatShoppingPaymentRequestHistory({
+                    amount: d?.amount,
+                    amountLabel: d?.paymentRequestAmountLabel,
+                    items: d?.paymentRequestItems,
+                    itemsText: d?.paymentRequestItemsText,
+                })
+                : "[代付请求]";
         case "contact_card":
             return `[名片:${d?.contactCardName || d?.label || "联系人"}]`;
-        case "family_card":
-            return `[亲属卡邀请:${d?.familyCardId || ""}:${d?.familyCardLabel || "亲属卡"}:每月额度¥${d?.familyCardMonthlyLimit || 0}:发卡方=${d?.familyCardIssuerType === "character" ? "角色" : "用户"}:状态=${d?.familyCardClaimStatus || "pending"}]`;
         case "app_card": {
             const historyText = d?.appHistoryText?.trim();
             if (historyText) return historyText;
@@ -1207,13 +1222,7 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
             if (d?.fileType === "image" && isImageGenerationMediaMessage(msg)) {
                 return formatImageGenerationDirective(msg);
             }
-            {
-                if (d?.fileType && d.fileType !== "file") return msg.content;
-                const fileText = String(d?.fileText || "").trim();
-                if (!fileText) return `${msg.content}\n（这个文件无法读取文字，只能看到文件名）`;
-                const excerpt = fileText.length > 10000 ? `${fileText.slice(0, 10000)}\n…（文件较长，只读取了前 10000 字）` : fileText;
-                return `${msg.content}\n【文件内容${d?.fileTextTruncated ? "（节选）" : ""}】\n${excerpt}`;
-            }
+            return msg.content;
         case "audio":
             return `[语音条:${d?.label ?? "语音消息"}]`;
         case "location":
@@ -1239,7 +1248,8 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
         }
         case "music_share": {
             const mTitle = d?.musicTitle || "未知歌曲";
-            return `[音乐分享:${mTitle}]`;
+            const context = msg.listeningContext ?? d?.listeningContext;
+            return `[音乐分享:${mTitle}]${context?.reference?.text ? `\n用户分享的歌词：“${context.reference.text}”` : ""}${msg.content.trim() ? `\n附言：${msg.content.trim()}` : ""}`;
         }
         case "xiaohongshu_note_share":
             return formatXiaohongshuShareForPrompt({
@@ -1786,13 +1796,11 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     const resolvedUserName = userIdentity?.name || userName;
     const blocks: PromptBlock[] = [];
     const timeAware = resolveTimeAware(input.timeAware);
-    const groupTimeMembers = members.map(member => ({
-        name: member.character.name,
-        timeZone: member.character.timeZone,
-    }));
-    const groupTimeContext = timeAware
-        ? input.timeContext ?? buildGroupTimeContext(groupTimeMembers)
-        : buildGroupTimeContext(groupTimeMembers, new Date(), false);
+    const groupTimeContext = input.timeContext
+        ?? buildGroupTimeContext(members.map(member => ({
+            name: member.character.name,
+            timeZone: member.character.timeZone,
+        })));
     const groupPromptTimestampOptions = input.promptTimestampOptions
         ?? getPromptTimestampOptionsForTimeContext(groupTimeContext);
     const beforeHistoryDepth = resolveBeforeHistoryDepth(history.length, unifiedRecentItems?.length);
@@ -1886,9 +1894,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
         const engine = new MacroEngine(char.name, resolvedUserName);
         applyTimeContextToMacroEngine(
             engine,
-            timeAware
-                ? input.memberTimeContexts?.[char.id] ?? buildCharacterTimeContext(char.timeZone)
-                : buildCharacterTimeContext(char.timeZone, new Date(), false),
+            input.memberTimeContexts?.[char.id] ?? buildCharacterTimeContext(char.timeZone),
         );
         engine.description = char.persona ?? "";
         engine.personality = char.personality ?? "";
@@ -2270,21 +2276,11 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             !finalPayload[finalPayload.length - 1].toolCalls?.length &&
             finalPayload[finalPayload.length - 1].role !== "tool";
 
-        // 防御性校验：只放行真正合法的图片地址。
-        //
-        // 为什么必须有它：用户清理媒体库（或换设备导档）之后，历史里的图片消息会留下
-        // 一个读不出来的引用——media-store://… 指向的 blob 已经不在了。把它原样塞进请求，
-        // 会让**整个请求**被 API 拒绝：
-        //   API Error 400: Unsupported image_url format
-        // 表现是「整个会话突然发不出消息」，而用户完全想不到跟自己删图有关（实测反馈）。
-        // 宁可这一轮少送一张图，也不能让会话哑火。
-        const imageUrlForApi = typeof b.imageUrl === "string" ? b.imageUrl.trim() : "";
-        const usableImageUrl = /^data:image\//i.test(imageUrlForApi) || /^https?:\/\//i.test(imageUrlForApi);
-        if (usableImageUrl) {
+        if (b.imageUrl) {
             // Vision message: build multi-part content with image (never merged)
             const parts: LLMContentPart[] = [];
             if (processedText) parts.push({ type: "text", text: processedText });
-            parts.push({ type: "image_url", image_url: { url: imageUrlForApi, detail: "low" } });
+            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: "low" } });
             finalPayload.push({
                 role: b.role,
                 content: parts,

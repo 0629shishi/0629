@@ -45,6 +45,7 @@ registerKvMigration(CONNECTORS_KEY);
  * App 自己的操作不用它——那些路径本来就会调 refresh。
  */
 export const MIX_CABINET_UPDATED_EVENT = "mix-cabinet-updated";
+export const MIX_SESSION_DELETED_EVENT = "mix-session-deleted";
 
 /** 官方件不可删除、不可改名（内容永远是当前出厂版） */
 export const MIX_BUILTIN_IDS: readonly string[] = [
@@ -309,6 +310,12 @@ export function clearMixPublishedByCloudId(type: "material" | "recipe", cloudId:
 
 // ---------- 对局 ----------
 
+export function loadMixSessionIds(): string[] {
+    const stored = readJson<Partial<MixSession>[]>(SESSIONS_KEY, []);
+    return Array.isArray(stored) ? stored.flatMap(session =>
+        typeof session?.id === "string" && session.id && session.recipe ? [session.id] : []) : [];
+}
+
 export function loadMixSessions(): MixSession[] {
     const stored = readJson<MixSession[]>(SESSIONS_KEY, []);
     return (Array.isArray(stored) ? stored : [])
@@ -333,6 +340,9 @@ export function saveMixSession(session: MixSession): void {
 export function deleteMixSession(id: string): void {
     const list = readJson<MixSession[]>(SESSIONS_KEY, []);
     writeJson(SESSIONS_KEY, list.filter((s) => s.id !== id));
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(MIX_SESSION_DELETED_EVENT, { detail: id }));
+    }
 }
 
 /**

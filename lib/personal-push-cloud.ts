@@ -4,8 +4,6 @@ import {
   normalizeBackupUrl,
 } from "./cloud-backup/config";
 import { kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
-import { isShellEnvironment } from "./shell-detect";
-import { cloudBreakerPaused, noteCloudFailure, noteCloudSuccess } from "@/lib/cloud-circuit-breaker";
 
 const PERSONAL_PUSH_STATE_KEY = "personal_push_cloud_state_v1";
 // 与 push-client 的账号订阅门控同一键；部署完成到独立订阅写入前必须保持关闭，
@@ -14,7 +12,7 @@ const PUSH_SUBSCRIPTION_GATE_KEY = "push_account_subscribed_v1";
 export const PERSONAL_PUSH_GATEWAY_SLUG = "ai-phone-push";
 export const PERSONAL_PUSH_GENERATE_SLUG = "push-generate";
 export const PERSONAL_PUSH_SW_SCOPE = "/personal-push/";
-export const PERSONAL_PUSH_SCHEMA_VERSION = 6;
+export const PERSONAL_PUSH_SCHEMA_VERSION = 3;
 
 registerKvMigration(PERSONAL_PUSH_STATE_KEY);
 
@@ -129,36 +127,8 @@ export async function setPersonalPushCloudScheduled(enabled: boolean): Promise<v
 }
 
 export function pushJobsFetch(init: RequestInit): Promise<Response> {
-  // 壳环境一律走站点任务接口，**不走个人云网关**。
-  //
-  // 原因是一处无法在客户端弥合的身份错配：个人云网关把任务一律挂在
-  // OWNER_ID("owner") 下，而 push-generate 投递时用的频道是
-  // shellpush:<job.user_id>；壳却以站点账号 id（单机自部署下 local_user）
-  // 订阅 shellpush:local_user。两边永远对不上，任务建了也没人收得到。
-  //
-  // 站点接口用的是同一个账号 id，与壳订阅天然一致：任务落库 user_id=local_user，
-  // 与壳订阅同库同键，push-generate 按 job.user_id 查订阅、发频道全都正确
-  // （自部署下站点与个人云共用同一个 Supabase 项目，cron 会照常捞取）。
-  /* 退避：连续失败后短暂跳过请求，到点自动恢复；不会永久停止 */
-  if (cloudBreakerPaused("push")) {
-    return Promise.resolve(new Response(JSON.stringify({ ok: false, error: "云端连续失败，正在退避重试" }), {
-      status: 503,
-      headers: { "Content-Type": "application/json" },
-    }));
-  }
-  const run = (): Promise<Response> => {
-    if (isShellEnvironment()) return fetch("/api/push/jobs", { ...init, credentials: "include" });
-    if (isPersonalPushCloudActive()) return personalPushFetch("jobs", init);
-    return fetch("/api/push/jobs", { ...init, credentials: "include" });
-  };
-  return run().then((res) => {
-    if (res.ok) noteCloudSuccess("push");
-    else noteCloudFailure("push", "HTTP " + res.status);
-    return res;
-  }, (err) => {
-    noteCloudFailure("push", err instanceof Error ? err.message : String(err));
-    throw err;
-  });
+  if (isPersonalPushCloudActive()) return personalPushFetch("jobs", init);
+  return fetch("/api/push/jobs", { ...init, credentials: "include" });
 }
 
 function wait(ms: number): Promise<void> {
@@ -202,7 +172,6 @@ async function waitForPersonalPushHealth(
       && data?.ok === true
       && Number(data.schemaVersion) >= PERSONAL_PUSH_SCHEMA_VERSION
       && data.capabilities?.includes("screen-chat-continuous")
-      && data.capabilities?.includes("life-schedule-cloud")
     ) return { ready: true };
     if (health?.ok && data?.ok === true) {
       lastError = "个人云版本较旧，请重新部署后再启用屏幕速聊。";
@@ -256,9 +225,7 @@ export async function connectPersonalPushCloud(): Promise<PersonalPushConnectOut
 
   const reported = Number(data.schemaVersion);
   const upToDate = reported >= PERSONAL_PUSH_SCHEMA_VERSION
-    && Boolean(data.capabilities?.includes("screen-chat-continuous"))
-    && Boolean(data.capabilities?.includes("life-schedule-cloud"))
-    && Boolean(data.capabilities?.includes("bridge-rule-workers"));
+    && Boolean(data.capabilities?.includes("screen-chat-continuous"));
   savePersonalPushState({
     enabled: true,
     projectRef,
@@ -273,7 +240,7 @@ export async function connectPersonalPushCloud(): Promise<PersonalPushConnectOut
   });
   return {
     status: "connected",
-    note: upToDate ? undefined : "云函数版本较旧：基础离线推送可用；屏幕速聊、云端常驻生活日程和现实桥规则任务拆分需要重新部署升级（云端数据不受影响）。",
+    note: upToDate ? undefined : "云函数版本较旧：基础离线推送可用，屏幕速聊等新能力需重新部署升级（云端数据不受影响）。",
   };
 }
 
@@ -288,20 +255,19 @@ export async function deployPersonalPushCloud(accessToken: string): Promise<Pers
   const projectRef = projectRefFromUrl(url);
   if (!projectRef) throw new Error("无法从 Supabase URL 解析项目标识。");
 
-  const [gatewayRes, generateRes, lifeSchedulerRes, resultRes, bridgeRes, screenRes, schemaRes] = await Promise.all([
+  const [gatewayRes, generateRes, resultRes, bridgeRes, screenRes, schemaRes] = await Promise.all([
     fetch("/ai-phone-push/gateway.mjs", { cache: "no-store" }),
     fetch("/ai-phone-push/push-generate.mjs", { cache: "no-store" }),
-    fetch("/ai-phone-push/life-scheduler.mjs", { cache: "no-store" }),
     fetch("/ai-phone-push/push-shortcut-result.mjs", { cache: "no-store" }),
     fetch("/ai-phone-push/push-bridge.mjs", { cache: "no-store" }),
     fetch("/ai-phone-push/screen-chat.mjs", { cache: "no-store" }),
     fetch("/ai-phone-push/schema.sql", { cache: "no-store" }),
   ]);
-  if (!gatewayRes.ok || !generateRes.ok || !lifeSchedulerRes.ok || !resultRes.ok || !bridgeRes.ok || !screenRes.ok || !schemaRes.ok) {
+  if (!gatewayRes.ok || !generateRes.ok || !resultRes.ok || !bridgeRes.ok || !screenRes.ok || !schemaRes.ok) {
     throw new Error("获取离线推送部署包失败，请刷新页面后重试。");
   }
-  const [gatewayCode, generateCode, lifeSchedulerCode, resultCode, bridgeCode, screenChatCode, schemaSql] = await Promise.all([
-    gatewayRes.text(), generateRes.text(), lifeSchedulerRes.text(), resultRes.text(), bridgeRes.text(), screenRes.text(), schemaRes.text(),
+  const [gatewayCode, generateCode, resultCode, bridgeCode, screenChatCode, schemaSql] = await Promise.all([
+    gatewayRes.text(), generateRes.text(), resultRes.text(), bridgeRes.text(), screenRes.text(), schemaRes.text(),
   ]);
 
   let response: Response;
@@ -309,7 +275,7 @@ export async function deployPersonalPushCloud(accessToken: string): Promise<Pers
     response = await fetch("/api/push/deploy-personal", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectRef, token, gatewayCode, generateCode, lifeSchedulerCode, resultCode, bridgeCode, screenChatCode, schemaSql }),
+      body: JSON.stringify({ projectRef, token, gatewayCode, generateCode, resultCode, bridgeCode, screenChatCode, schemaSql }),
     });
   } catch {
     throw new Error("无法访问站点部署接口，请检查网络后重试。");

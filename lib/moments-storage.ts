@@ -6,7 +6,6 @@ import { loadCharacters } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { DEFAULT_MOMENTS_BILINGUAL_PROMPT } from "./bilingual-prompt-defaults";
 import { canCharacterSeeMomentPost, getVisibleMomentCommentsForCharacter } from "./character-world-storage";
-import { appendLifeTimelineEntry, loadVirtualLifeState, saveVirtualLifeState } from "./life/life-storage";
 import {
     initMomentsDb,
     dbPutPost,
@@ -28,6 +27,9 @@ registerKvMigration(PENDING_REACTIONS_KEY);
 // JSON blob). The caches are hydrated once at startup via hydrateMomentsStorage();
 // reads before hydration return empty (services/UI start after hydration).
 let _postsCache: MomentPost[] | null = null;
+export function refreshMomentImageRecord(row: MomentPost) {
+    if (_postsCache) _postsCache = _postsCache.map(post => post.id === row.id ? { ...post, photoUrl:row.photoUrl } : post);
+}
 let _commentsCache: MomentComment[] | null = null;
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;
@@ -114,24 +116,6 @@ export function addMomentPost(post: Omit<MomentPost, "id" | "likes" | "createdAt
     };
     _postsCache = [newPost, ...loadMomentPosts()]; // newest first
     dbPutPost(newPost);
-    try {
-        const life = loadVirtualLifeState();
-        if (life.settings.enabled) {
-            const isCharacter = newPost.authorType === "character";
-            const author = isCharacter ? loadCharacters().find(item => item.id === newPost.authorId)?.name ?? "角色" : "你";
-            const logged = appendLifeTimelineEntry(life, {
-                category: "social",
-                title: isCharacter ? author + "发了一条朋友圈" : "你发布了一条朋友圈",
-                details: (newPost.content || newPost.photoDescription || "发布了动态").slice(0, 160),
-                actorId: isCharacter ? newPost.authorId : "player",
-                actorName: author,
-                sourceId: newPost.id,
-            });
-            saveVirtualLifeState(logged);
-        }
-    } catch {
-        // Social feed must continue to work if Life timeline persistence is unavailable.
-    }
     return newPost;
 }
 
@@ -227,13 +211,14 @@ export function toggleMomentLike(
     postId: string,
     authorType: "user" | "character",
     authorId: string,
+    chatAccountId?: string,
 ): boolean {
     const posts = loadMomentPosts();
     const post = posts.find(p => p.id === postId);
     if (!post) return false;
 
     const existingIdx = post.likes.findIndex(
-        l => l.authorType === authorType && l.authorId === authorId
+        l => l.authorType === authorType && l.authorId === authorId && (authorType !== "user" || (l.chatAccountId || undefined) === (chatAccountId || undefined))
     );
 
     if (existingIdx >= 0) {
@@ -244,6 +229,7 @@ export function toggleMomentLike(
         post.likes.push({
             authorType,
             authorId,
+            ...(authorType === "user" && chatAccountId ? { chatAccountId } : {}),
             createdAt: new Date().toISOString(),
         });
         dbPutPost(post);
@@ -360,6 +346,7 @@ const MOMENTS_CONFIG_KEY = "ai_phone_moments_config_v1";
 registerKvMigration(MOMENTS_CONFIG_KEY);
 
 export type MomentsInteractionConfig = {
+    imageMode: "scene" | "legacy";
     postIntervalMinHours: number;   // 发帖间隔最小（小时）
     postIntervalMaxHours: number;   // 发帖间隔最大（小时）
     firstCommentDelaySec: number;   // 首条评论延迟（秒）
@@ -376,6 +363,7 @@ export type MomentsInteractionConfig = {
 };
 
 export const DEFAULT_MOMENTS_CONFIG: MomentsInteractionConfig = {
+    imageMode: "scene",
     postIntervalMinHours: 24,
     postIntervalMaxHours: 48,
     firstCommentDelaySec: 120,

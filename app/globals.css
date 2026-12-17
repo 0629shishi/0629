@@ -65,3 +65,27 @@ netlify-drawer {
   pointer-events: none !important;
   z-index: -9999 !important;
 }
+
+/* Favorites app styles */
+
+/* ── 收藏中心 ───────────────────────────────────────────── */
+.favorites-app {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--c-text, #243042);
+  background: var(--c-page-body-bg, #f5f6f8);
+}
+
+
+.favorites-app .page-header-btn {
+  width: 40px;
+  height: 40px;
+  border: 0;
+  color: var(--c-text-title, #172033);
+  background: transparent;
+  display: grid;
+  place-items: center;
+}

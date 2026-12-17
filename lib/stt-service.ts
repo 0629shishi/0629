@@ -1,32 +1,5 @@
 // lib/stt-service.ts — 语音识别服务（浏览器 Web Speech API）
 
-type SpeechRecognitionAlternativeLike = { transcript: string };
-type SpeechRecognitionResultLike = {
-    isFinal: boolean;
-    0: SpeechRecognitionAlternativeLike;
-};
-type SpeechRecognitionResultsLike = ArrayLike<SpeechRecognitionResultLike>;
-type SpeechRecognitionEventLike = { results: SpeechRecognitionResultsLike };
-type SpeechRecognitionErrorEventLike = { error: string };
-
-interface SpeechRecognitionLike {
-    lang: string;
-    continuous: boolean;
-    interimResults: boolean;
-    maxAlternatives: number;
-    onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-    onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
-    onend: (() => void) | null;
-    start(): void;
-    stop(): void;
-    abort(): void;
-}
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
-type SpeechRecognitionWindow = Window & {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
-};
-
 export type STTCallbacks = {
     onInterim: (text: string) => void;
     onFinal: (text: string) => void;
@@ -42,6 +15,15 @@ export type STTSession = {
     isSupported: boolean;
 };
 
+function getBrowserSpeechRecognition() {
+    if (typeof window === "undefined") return undefined;
+    return (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+}
+
+export function isBrowserSpeechRecognitionSupported(): boolean {
+    return Boolean(getBrowserSpeechRecognition());
+}
+
 /**
  * Create an STT session using browser Web Speech API.
  */
@@ -49,8 +31,7 @@ export function createSTTSession(
     callbacks: STTCallbacks,
     lang = "zh-CN",
 ): STTSession {
-    const SpeechRecognition =
-        (window as SpeechRecognitionWindow).SpeechRecognition || (window as SpeechRecognitionWindow).webkitSpeechRecognition;
+    const SpeechRecognition = getBrowserSpeechRecognition();
 
     if (!SpeechRecognition) {
         return {
@@ -71,7 +52,7 @@ export function createSTTSession(
     let finalText = "";
     let hadNoSpeech = false;
 
-    recognition.onresult = (event: SpeechRecognitionEventLike) => {
+    recognition.onresult = (event: any) => {
         if (aborted) return;
 
         let interim = "";
@@ -88,7 +69,7 @@ export function createSTTSession(
         callbacks.onInterim(finalText + interim);
     };
 
-    recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
+    recognition.onerror = (event: any) => {
         if (aborted) return;
         if (event.error === "aborted") return;
 

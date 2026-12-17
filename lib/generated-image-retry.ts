@@ -1,6 +1,9 @@
+import { markImageCall } from "./image-call-log";
+import { loadMomentsConfig } from "./moments-storage";
 import { saveChatImageToIndexedDB } from "./chat-asset-storage";
 import { syncChatGeneratedImagePromptText, updateChatMessage, type ChatMessage } from "./chat-storage";
 import { generatedImageFilename, generateImageFromConfiguredApi } from "./image-generation-service";
+import { generateMomentPhoto, isMomentEmptyScene } from "./moment-photo-generation";
 import { updateMomentPost } from "./moments-storage";
 import type { MomentPost } from "./moments-types";
 
@@ -40,7 +43,7 @@ export function isPendingChatGeneratedImageMessage(message: Pick<ChatMessage, "m
 export async function generateAndApplyChatGeneratedImage(
     message: ChatMessage,
     characterId?: string,
-    options?: { signal?: AbortSignal; description?: string; useReferenceImage?: boolean; characterIds?: string[] },
+    options?: { signal?: AbortSignal; description?: string; useReferenceImage?: boolean; useUserReferenceImage?: boolean },
 ): Promise<ChatMessage> {
     const previousDescription = message.mediaData?.label?.trim() || "";
     const description = (options?.description ?? previousDescription).trim();
@@ -48,8 +51,10 @@ export async function generateAndApplyChatGeneratedImage(
 
     const effectiveUseReference = options?.useReferenceImage !== undefined
         ? options.useReferenceImage
-        : (message.mediaData?.disableReferenceImage !== true && message.mediaData?.useReferenceImage !== false);
-    const effectiveCharacterIds = options?.characterIds ?? message.mediaData?.imageGenerationCharacterIds;
+        : (message.mediaData?.useReferenceImage === true);
+    const effectiveUseUserReference = options?.useUserReferenceImage !== undefined
+        ? options.useUserReferenceImage
+        : (message.mediaData?.useUserReferenceImage === true);
 
     if (
         (previousDescription && previousDescription !== description) ||
@@ -66,8 +71,7 @@ export async function generateAndApplyChatGeneratedImage(
                 ...message.mediaData,
                 label: description,
                 useReferenceImage: effectiveUseReference,
-                disableReferenceImage: !effectiveUseReference,
-                imageGenerationCharacterIds: effectiveCharacterIds,
+                useUserReferenceImage: effectiveUseUserReference,
                 imageGenerationStatus: "pending",
                 imageGenerationError: undefined,
             },
@@ -81,8 +85,7 @@ export async function generateAndApplyChatGeneratedImage(
             characterId,
             appId: "chat",
             useReferenceImage: effectiveUseReference,
-            characterIds: effectiveCharacterIds,
-            participantIds: effectiveCharacterIds,
+            includeUserReferenceImage: effectiveUseUserReference ? undefined : false,
             signal: options?.signal,
         });
         if (!generated) throw new Error("生图配置未启用或不完整");
@@ -95,10 +98,9 @@ export async function generateAndApplyChatGeneratedImage(
             fileType: "image",
             fileName,
             useReferenceImage: effectiveUseReference,
-            disableReferenceImage: !effectiveUseReference,
+            useUserReferenceImage: effectiveUseUserReference,
             imageGenerationMediaRef: generated.mediaRef,
             imageGenerationPrompt: generated.prompt,
-            imageGenerationCharacterIds: effectiveCharacterIds,
             imageGenerationUsedReference: generated.usedReferenceImage,
             imageGenerationStatus: "generated",
             imageGenerationError: undefined,
@@ -118,8 +120,7 @@ export async function generateAndApplyChatGeneratedImage(
                 ...message.mediaData,
                 label: description,
                 useReferenceImage: effectiveUseReference,
-                disableReferenceImage: !effectiveUseReference,
-                imageGenerationCharacterIds: effectiveCharacterIds,
+                useUserReferenceImage: effectiveUseUserReference,
                 imageGenerationStatus: "failed",
                 imageGenerationError: errorToMessage(error),
             },
@@ -134,12 +135,12 @@ export async function retryChatGeneratedImage(
     characterId?: string,
     nextDescription?: string,
     useReferenceImage?: boolean,
-    characterIds?: string[],
+    useUserReferenceImage?: boolean,
 ): Promise<ChatMessage> {
     return generateAndApplyChatGeneratedImage(message, characterId, {
         description: nextDescription,
         useReferenceImage,
-        characterIds,
+        useUserReferenceImage,
     });
 }
 
@@ -147,44 +148,45 @@ export async function retryMomentGeneratedPhoto(
     post: MomentPost,
     nextDescription?: string,
     useReferenceImage?: boolean,
-    characterIds?: string[],
+    useUserReferenceImage?: boolean,
+    noPeople?: boolean,
 ): Promise<MomentPost> {
     const description = (nextDescription ?? post.photoDescription)?.trim();
     if (!description) throw new Error("缺少图片描述，无法重新生成");
 
-    const effectiveUseReference = useReferenceImage !== undefined
-        ? useReferenceImage
-        : (post.photoUseReferenceImage !== false);
+    const emptyScene = loadMomentsConfig().imageMode !== "legacy" && ((noPeople ?? post.photoNoPeople ?? false) || isMomentEmptyScene(description));
+    const effectiveUseReference = !emptyScene && (useReferenceImage ?? post.photoUseReferenceImage === true);
+    const effectiveUseUserReference = !emptyScene && (useUserReferenceImage ?? post.photoUseUserReferenceImage === true);
 
     // 同聊天：重试先置 pending 并广播，卡片立刻显示"图片生成中…"；成功/失败都会再写状态。
     updateMomentPost(post.id, {
         photoDescription: description,
+        photoNoPeople: emptyScene,
         photoUseReferenceImage: effectiveUseReference,
-        ...(characterIds ? { photoGenerationCharacterIds: characterIds } : {}),
+        photoUseUserReferenceImage: effectiveUseUserReference,
         photoGenerationStatus: "pending",
         photoGenerationError: undefined,
     });
     dispatchMomentsUpdated();
 
     try {
-        const generated = await generateImageFromConfiguredApi({
-            description,
+        const generated = await generateMomentPhoto(description, {
             characterId: post.authorType === "character" ? post.authorId : undefined,
-            appId: "moments",
-            useReferenceImage: effectiveUseReference,
-            characterIds,
-            participantIds: characterIds,
+            identityId: post.userIdentityId,
+            characterReference: effectiveUseReference, userReference: effectiveUseUserReference, noPeople: emptyScene, priority: true,
         });
         if (!generated) throw new Error("生图配置未启用或不完整");
 
         const assetId = await saveChatImageToIndexedDB(generated.blob);
+        markImageCall(generated.requestId, { stage: "saved" });
         const updated = updateMomentPost(post.id, {
             photoUrl: `asset://${assetId}`,
             photoDescription: description,
             photoUseReferenceImage: effectiveUseReference,
+            photoUseUserReferenceImage: effectiveUseUserReference,
             photoGenerationStatus: "generated",
             photoGenerationPrompt: generated.prompt,
-            ...(characterIds ? { photoGenerationCharacterIds: characterIds } : {}),
+            photoGenerationUsedReference: generated.usedReferenceImage,
             photoGenerationError: undefined,
         });
         if (!updated) throw new Error("原朋友圈不存在，无法替换图片");
@@ -194,6 +196,7 @@ export async function retryMomentGeneratedPhoto(
         updateMomentPost(post.id, {
             photoDescription: description,
             photoUseReferenceImage: effectiveUseReference,
+            photoUseUserReferenceImage: effectiveUseUserReference,
             photoGenerationStatus: "failed",
             photoGenerationError: errorToMessage(error),
         });
