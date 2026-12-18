@@ -1,8 +1,8 @@
 import type { CustomAppIconId } from "@/lib/custom-app-types";
 
 export type IconId =
-  | "chat"
   | "favorites"
+  | "chat"
   | "diary"
   | "music"
   | "reading"
@@ -41,8 +41,7 @@ export type IconId =
   | "heartcraft"
   | "focuscompanion"
   | "wallet"
-  | "anonymous_qa"
-;
+  | "anonymous_qa";
 
 // 桌面文件夹：以 folder: 前缀的 id 伪装成图标占一个格子参与拖拽/换页，
 // 内容（名字 + 成员图标）另存 DesktopFolderMap。文件夹不允许进 dock。
@@ -68,7 +67,7 @@ export type IconMeta = {
   path?: string;
 };
 
-export const PAGE_1_DEFAULT: IconId[] = ["chat", "diary", "music", "calendar", "checkphone", "shopping", "reading", "interview_magazine"];
+export const PAGE_1_DEFAULT: IconId[] = ["favorites", "chat", "diary", "music", "calendar", "checkphone", "shopping", "reading", "interview_magazine"];
 
 export const PAGE_2_DEFAULT: IconId[] = [
   "cocreate",

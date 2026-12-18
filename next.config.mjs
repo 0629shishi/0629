@@ -30,6 +30,7 @@ const nextConfig = {
   typescript: {
     // 历史注释里的 TS 错误均已修复（2026-10 全仓 tsc --noEmit 零错误），构建期类型检查重新打开，
     // 防止类型回归悄悄溜进 main。若个别文件需要豁免，用 // @ts-expect-error 精确标注，不要整体关闭。
+    // 2026-12 合并 0629shishi/0629 收藏入口提交后，全仓 tsc --noEmit 再次验证零错误，保持门禁开启。
     ignoreBuildErrors: false,
   },
   outputFileTracingIncludes: {
