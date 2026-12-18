@@ -18,6 +18,7 @@ import { formatXiaohongshuShareForPrompt, type ChatSharePayload } from "@/lib/ch
 import { CHAT_OPEN_SESSION_EVENT, CHAT_OPEN_ADD_CONTACT_EVENT } from "@/lib/chat-notification-events";
 import { CHAT_SESSIONS_MERGED_EVENT, type ChatSessionsMergedDetail } from "@/lib/chat-session-merge";
 import { getMascotSettingsSnapshot } from "@/lib/mascot-settings";
+import type { ReverseChatControl, ReverseScope } from "@/lib/reverse-phone-types";
 
 type TabKey = "messages" | "contacts" | "feeds" | "me";
 
@@ -27,10 +28,14 @@ export type PhoneChatAppProps = {
     onSessionChange?: (session: ChatSession | null) => void;
     sharePayload?: ChatSharePayload | null;
     onShareDone?: () => void;
+    /** 反向手机「检查」模式的会话/页签控制（由 checkphone 反向手机页传入） */
+    inspectionControl?: ReverseChatControl;
+    /** 被检查的角色与反向权限作用域 */
+    inspectionViewer?: { characterId: string; scope: ReverseScope };
 };
 
-export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSessionId, onSessionChange, sharePayload, onShareDone }: PhoneChatAppProps) {
-    const [activeTab, setActiveTab] = useState<TabKey>("messages");
+export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSessionId, onSessionChange, sharePayload, onShareDone, inspectionControl, inspectionViewer }: PhoneChatAppProps) {
+    const [activeTab, setActiveTab] = useState<TabKey>(() => inspectionControl?.page === "me" || inspectionControl?.page === "wallet" ? "me" : "messages");
     const [showHistorySearch, setShowHistorySearch] = useState(false);
     const [activeSession, setActiveSession] = useState<ChatSession | null>(null);
     const [activeMascot, setActiveMascot] = useState(false);
@@ -78,6 +83,17 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             setActiveTab("contacts");
         }
     }, [sharePayload]);
+
+    // 反向手机检查模式：按外部控制项同步页签（messages→消息，me/wallet→我的）。
+    // 会话级可见性过滤依赖 reverseAllowedSessions 等 J 线模块，M 线暂不下沉到 ChatMessageList。
+    const inspectionActive = Boolean(inspectionControl);
+    const inspectionPage = inspectionControl?.page;
+    const inspectionCharacterId = inspectionViewer?.characterId;
+    const inspectionScopeKey = inspectionViewer?.scope.key;
+    useEffect(() => {
+        if (!inspectionActive) return;
+        setActiveTab(inspectionPage === "messages" ? "messages" : "me");
+    }, [inspectionActive, inspectionPage, inspectionCharacterId, inspectionScopeKey]);
 
     useEffect(() => {
         const handler = (e: Event) => {
@@ -256,6 +272,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     return (
         <div
             className="chat-app absolute inset-0 flex flex-col overflow-hidden z-10"
+            data-chat-inspection={inspectionControl ? "" : undefined}
             {...(activeSession || activeMascot ? { "data-room-active": "" } : {})}
             {...(hideTabBar ? { "data-tabbar-hidden": "" } : {})}
         >

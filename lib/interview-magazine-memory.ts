@@ -22,6 +22,10 @@ export type InterviewMagazineProjectionEntry = {
 };
 
 type RecordInterviewMagazineProjectionInput = {
+  /** 本期杂志实际投递/面向的角色 id 列表（J 线合并字段）。 */
+  recipientCharacterIds?: string[];
+  /** 记录者在访谈中的身份视角。 */
+  userRole?: "guest" | "host" | "observer";
   issueId: string;
   issueNumber: number;
   title: string;

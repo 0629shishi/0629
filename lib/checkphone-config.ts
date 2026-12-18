@@ -149,6 +149,8 @@ export type CheckPhoneChatBubble = {
   timeLabel: string;
   direction: "incoming" | "outgoing";
   authorLabel?: string;
+  /** 代发消息标记：由用户代角色发送。 */
+  source?: "proxy";
 };
 
 export type CheckPhoneChatConversation = {
@@ -156,8 +158,17 @@ export type CheckPhoneChatConversation = {
   name: string;
   preview: string;
   timeLabel: string;
+  /** 会话对方类型：真人用户 / 角色 / NPC。 */
+  peerType?: "user" | "character" | "npc";
+  peerUserKey?: string;
+  peerCharacterId?: string;
+  /** 等待角色回复的操作挂起状态（反向代发/自动化）。 */
+  pendingReply?: { operationId: string; sentMessageId: string; state?: "waiting" | "stopped" | "failed" };
+  lastActivityAt?: string;
   muted?: boolean;
   pinned?: boolean;
+  /** 角色给聊天对象的备注，不更改联系人真实姓名。 */
+  remark?: string;
   tagLabel: string;
   messages: CheckPhoneChatBubble[];
 };
@@ -202,11 +213,19 @@ export type CheckPhoneChatContact = {
   relationLabel: string;
   recentLabel: string;
   note: string;
+  /** 自动刷新时建议的用户备注；已有真实私聊备注始终优先。 */
+  userRemark?: string;
+  /** Suggested remarks belong to the account and identity used during generation. */
+  userRemarkKey?: string;
 };
 
 export type CheckPhoneChatPayload = {
   headerTitle: string;
   headerSubtitle: string;
+  /** 自动刷新时建议的用户备注；已有真实私聊备注始终优先。 */
+  userRemark?: string;
+  /** Suggested remarks belong to the account and identity used during generation. */
+  userRemarkKey?: string;
   conversations: CheckPhoneChatConversation[];
   groups: CheckPhoneChatGroup[];
   momentsFeed: CheckPhoneChatMomentItem[];

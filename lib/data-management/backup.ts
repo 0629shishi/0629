@@ -3,6 +3,7 @@ import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
 import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES } from "./modules";
 import { clearSource, exportSource, importSource, inspectSource } from "./idb";
+import { createFavoriteExportTransform } from "../favorites-transfer";
 import { createMediaCollector, estimateValueBytes, utf8Bytes, type MediaCollector, type MediaResolver } from "./serializers";
 import type {
   BackupEnvelope,
@@ -161,6 +162,8 @@ export type BackupOptions = {
    * 云端备份不传这个（连接云的凭据不该躺在那个云里）。
    */
   includeCloudCredentials?: boolean;
+  /** 只导出指定的单条收藏实体（收藏 APP 内逐项导出时传入）。 */
+  favoriteEntity?: import("../favorites-transfer").FavoriteExportEntity;
 };
 
 /** 云服务连接信息的附加数据源：挂在「设置与规则」模块下，导入时按普通键值写回 */
@@ -246,14 +249,20 @@ export async function buildSingleSourcePayload(
   const imageCutoffMs = options.dynamicImageDays
     ? Date.now() - options.dynamicImageDays * 24 * 60 * 60 * 1000
     : undefined;
-  let sourcePayload = await exportSource(source, moduleCollector, stripping, imageCutoffMs);
+  // 增量自 J 线：收藏库支持按实体（角色/群）选择性导出；媒体缺失不中断，收集为警告。
+  const favoriteSource = source.type === "indexeddb" && source.dbName === "AiPhoneFavoritesDB";
+  const favoriteMissing: string[] = [];
+  const favoriteTransform = favoriteSource
+    ? createFavoriteExportTransform(options.favoriteEntity, stripping, moduleCollector, favoriteMissing)
+    : undefined;
+  let sourcePayload = await exportSource(source, moduleCollector, stripping, imageCutoffMs, favoriteTransform);
   if (stripping) sourcePayload = stripMediaFromSource(sourcePayload);
   const records = countSourceRecords(sourcePayload);
   const payload: ModulePayload = { moduleId: dataModule.id, sources: [sourcePayload] };
   const warnings = sourcePayload.type === "indexeddb" && sourcePayload.error
     ? [`「${dataModule.label}」${sourcePayload.error}`]
     : [];
-  return { payload, records, warnings };
+  return { payload, records, warnings: [...warnings, ...favoriteMissing] };
 }
 
 export async function buildBackupEnvelope(moduleIds?: DataModuleId[], options: BackupOptions = {}): Promise<BackupEnvelope> {
@@ -432,7 +441,7 @@ const ZIP_FLUSH_BYTES = 8 * 1024 * 1024;
  * 一片，几百 MB 的备份到这一步仍可能被系统杀页——前面省下来的全白省。改成边压边把
  * 分片封进 Blob（浏览器通常落盘），堆里任何时刻只留最后不到 8MB。
  */
-function generateZipBlob(zip: JSZip): Promise<Blob> {
+export function generateZipBlob(zip: JSZip): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const parts: Blob[] = [];
     // Cast 同 serializers.bytesToBlob：TS 5.7 把 Uint8Array 标成 <ArrayBufferLike>，

@@ -414,11 +414,13 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         return { ok: true, message: `正在播放「${track.title}」`, track };
     }, [playTrack, playUrl]);
 
-    const playByQuery = useCallback(async (query: string, artist?: string): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
+    const playByQuery = useCallback(async (query: string, artist?: string, canPlay?: () => boolean): Promise<{ ok: boolean; message: string; track?: MusicTrack }> => {
         const found = await findPlayableMatch(query, artist);
+        if (canPlay && !canPlay()) return { ok: false, message: "" };
         if (!found) return { ok: false, message: "没有找到可播放的音乐" };
         const { result, playUrl: onlineUrl } = found;
         if (result.source === "local" && result.localTrack) {
+            if (canPlay && !canPlay()) return { ok: false, message: "" };
             return playResolvedTrack(result.localTrack);
         }
         if (result.source === "netease" && result.neteaseResult && onlineUrl) {
@@ -427,6 +429,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
                 getNeteaseSongDetail(r.id).catch(() => null),
                 getNeteaseLyrics(r.id).catch(() => ""),
             ]);
+            if (canPlay && !canPlay()) return { ok: false, message: "" };
             const track: MusicTrack = {
                 id: `netease_${r.id}`,
                 title: detail?.name || r.name,

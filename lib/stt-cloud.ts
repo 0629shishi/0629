@@ -133,7 +133,7 @@ export async function startCallRecording(): Promise<ActiveCallRecording> {
 }
 
 /** 调 OpenAI 兼容 /audio/transcriptions 把录音转文字。 */
-export async function transcribeAudioBlob(blob: Blob, config: CloudSttConfig): Promise<string> {
+export async function transcribeAudioBlob(blob: Blob, config: CloudSttConfig, externalSignal?: AbortSignal): Promise<string> {
     const type = (blob.type || "").toLowerCase();
     const ext = type.includes("mp4") ? "mp4"
         : type.includes("ogg") ? "ogg"
@@ -144,6 +144,11 @@ export async function transcribeAudioBlob(blob: Blob, config: CloudSttConfig): P
     form.set("file", blob, `speech.${ext}`);
 
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+        if (externalSignal.aborted) controller.abort();
+        else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS);
     try {
         const res = await fetch(`${config.baseUrl}/audio/transcriptions`, {
@@ -170,5 +175,6 @@ export async function transcribeAudioBlob(blob: Blob, config: CloudSttConfig): P
         throw e;
     } finally {
         clearTimeout(timer);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
     }
 }

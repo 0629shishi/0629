@@ -62,6 +62,7 @@ import {
   canCharacterSeeMomentPost,
   getVisibleMomentCommentsForCharacter,
   getVisibleMomentLikesForCharacter,
+  getCharacterWorldGroup,
 } from "./character-world-storage";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
@@ -5245,6 +5246,7 @@ export async function generateCheckPhoneChat(
   characterId: string,
   previousPayload?: CheckPhoneChatPayload | null,
   previousUpdatedAt?: string,
+  requestedPeerId?: string,
 ): Promise<{ payload: CheckPhoneChatPayload | null; summary: string; error?: string; debugRawOutput?: string }> {
   const { apiConfig, preset, worldBooks, regexes } = resolveCheckPhoneConfigs(characterId);
   if (!apiConfig) return { payload: null, summary: "", error: "未找到可用的 API 配置", debugRawOutput: "" };
@@ -5259,6 +5261,8 @@ export async function generateCheckPhoneChat(
       ].filter(Boolean).join("\n"),
       lastRefreshAt: previousUpdatedAt ?? "",
     });
+    const requestedPeer = loadCharacters().find(item => item.id === requestedPeerId && item.id !== characterId && getCharacterWorldGroup(characterId)?.memberIds.includes(item.id));
+    if (requestedPeer) messages.push({ role: "system", content: `本次用户正在查看${requestedPeer.name}的空会话，必须在补充会话中生成此人的真实交流正文。[角色ID]${requestedPeer.id}，[名称]${requestedPeer.name}。保留其他已有记录，不生成用户私聊。` });
     const rawOutput = await sendLLMRequest(
       apiConfig,
       preset,

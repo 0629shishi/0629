@@ -7,6 +7,7 @@ import { marked } from "marked";
 import DOMPurify, { type Config as DOMPurifyConfig } from "dompurify";
 import { translateReasoningText } from "@/lib/reasoning-translate";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
+import { decorateStoryDialogue, clearStoryDialogueDecoration } from "@/lib/story-dialogue-decoration";
 
 export type StoryVoiceSegment = {
     id: string;
@@ -256,11 +257,14 @@ function MarkdownSegment({
     scopeClass,
     voiceIdPrefix,
     playingVoiceSegmentId,
+    colorDialogue = false,
 }: {
     content: string;
     scopeClass: string;
     voiceIdPrefix?: string;
     playingVoiceSegmentId?: string | null;
+    /** 把「」对白文本包一层 .story-dialogue 以便按角色对话着色（对齐 J 线） */
+    colorDialogue?: boolean;
 }) {
     const html = useMemo(() => {
         const voicePlaceholders: Array<{ token: string; html: string }> = [];
@@ -402,6 +406,14 @@ function MarkdownSegment({
             if (label) label.textContent = "■";
         }
     }, [playingVoiceSegmentId, html]);
+
+    // 对白着色：直接在渲染后的 DOM 上包裹「」内容，markdown 重建后重新装饰
+    useEffect(() => {
+        const root = rootRef.current;
+        if (!root) return;
+        clearStoryDialogueDecoration(root);
+        if (colorDialogue) decorateStoryDialogue(root);
+    }, [html, colorDialogue]);
 
     return <div ref={rootRef} className={scopeClass} style={{ whiteSpace: "normal" }} dangerouslySetInnerHTML={{ __html: html }} />;
 }
@@ -621,9 +633,11 @@ export interface StoryHtmlRendererProps {
     playingVoiceSegmentId?: string | null;
     statusRenderHtml?: string;
     theaterRenderHtml?: string;
+    /** 「」对白着色开关（剧情美化预览等场景使用） */
+    colorDialogue?: boolean;
 }
 
-function StoryHtmlRendererInner({ content, messageId, onOptionSelect, htmlPageMode = "auto", serifIframeFallback = false, onVoicePlay, playingVoiceSegmentId, statusRenderHtml, theaterRenderHtml }: StoryHtmlRendererProps) {
+function StoryHtmlRendererInner({ content, messageId, onOptionSelect, htmlPageMode = "auto", serifIframeFallback = false, onVoicePlay, playingVoiceSegmentId, statusRenderHtml, theaterRenderHtml, colorDialogue = false }: StoryHtmlRendererProps) {
     const segments = useMemo(() => splitContent(content), [content]);
     const scopeClass = `smsg-${messageId.slice(-8)}`;
     const containerRef = useRef<HTMLDivElement>(null);
@@ -660,16 +674,16 @@ function StoryHtmlRendererInner({ content, messageId, onOptionSelect, htmlPageMo
                                 if (innerSeg.type === "fold") {
                                     return (
                                         <StoryFoldBlock key={`fold-inner-${i}-${innerIndex}`} label={innerSeg.label} content={innerSeg.content} scopeClass={scopeClass}>
-                                            <MarkdownSegment content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} />
+                                            <MarkdownSegment content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />
                                         </StoryFoldBlock>
                                     );
                                 }
-                                return <MarkdownSegment key={`fold-md-${i}-${innerIndex}`} content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} />;
+                                return <MarkdownSegment key={`fold-md-${i}-${innerIndex}`} content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />;
                             })}
                         </StoryFoldBlock>
                     );
                 }
-                return <MarkdownSegment key={`md-${i}`} content={seg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`md:${i}`)} playingVoiceSegmentId={playingVoiceSegmentId} />;
+                return <MarkdownSegment key={`md-${i}`} content={seg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`md:${i}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />;
             })}
         </div>
     );

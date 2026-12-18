@@ -255,3 +255,55 @@ export function kvKeysWithPrefix(prefix: string): string[] {
 export function kvEntries(): Array<{ key: string; value: string }> {
     return Array.from(_cache.entries()).map(([key, value]) => ({ key, value }));
 }
+
+// ── Persisted read/write helpers (cross-tab scheduling, claims, atomic RMW) ──
+// Ported from the jianchu line so newer feature modules share the same IndexedDB
+// persistence semantics while the synchronous cache above stays untouched.
+export async function kvReadPersisted(key: string): Promise<string | null> {
+    return (await kvDb.entries.get(key))?.value ?? null;
+}
+
+export async function kvDeletePersisted(key: string): Promise<void> {
+    await kvDb.entries.delete(key);
+    _cache.delete(key);
+    if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
+}
+
+export async function kvClaim(key: string): Promise<boolean> {
+    return kvDb.transaction("rw", kvDb.entries, async () => {
+        if (await kvDb.entries.get(key)) return false;
+        await kvDb.entries.add({ key, value: "1" });
+        return true;
+    });
+}
+
+export async function kvRemoveClaims(prefix: string): Promise<void> {
+    await kvDb.entries.where("key").startsWith(prefix).delete();
+}
+
+export async function kvUpdatePersisted(
+    key: string,
+    update: (value: string | null) => string,
+): Promise<void> {
+    await kvDb.transaction("rw", kvDb.entries, async () => {
+        const current = await kvDb.entries.get(key);
+        const value = update(current?.value ?? _cache.get(key) ?? null);
+        await kvDb.entries.put({ key, value });
+        _cache.set(key, value);
+    });
+}
+
+export async function kvUpdatePersistedEntries(
+    updates: Record<string, (value: string | null) => string>,
+): Promise<void> {
+    const entries = await kvDb.transaction("rw", kvDb.entries, async () => {
+        const pending: Array<{ key: string; value: string }> = [];
+        for (const [key, update] of Object.entries(updates)) {
+            const current = await kvDb.entries.get(key);
+            pending.push({ key, value: update(current?.value ?? _cache.get(key) ?? null) });
+        }
+        await kvDb.entries.bulkPut(pending);
+        return pending;
+    });
+    for (const { key, value } of entries) _cache.set(key, value);
+}

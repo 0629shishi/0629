@@ -331,6 +331,27 @@ export async function getNeteasePlayUrl(songId: number): Promise<string | null> 
     return info.url;
 }
 
+export type NeteaseLyricData = {
+    lyrics: string;
+    tlyrics: string;
+};
+
+/** Get both original and translated lyrics for a Netease song. */
+export async function getNeteaseLyricData(songId: number): Promise<NeteaseLyricData> {
+    const base = neteaseBase();
+    if (!base) return { lyrics: "", tlyrics: "" };
+    try {
+        const response = await fetch(withNeteaseParams(`${base}/lyric?id=${songId}`));
+        const data = await response.json();
+        return {
+            lyrics: typeof data?.lrc?.lyric === "string" ? data.lrc.lyric : "",
+            tlyrics: typeof data?.tlyric?.lyric === "string" ? data.tlyric.lyric : "",
+        };
+    } catch {
+        return { lyrics: "", tlyrics: "" };
+    }
+}
+
 /** Get lyrics for a Netease song */
 export async function getNeteaseLyrics(songId: number): Promise<string> {
     const base = neteaseBase();

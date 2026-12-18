@@ -77,12 +77,14 @@ function GalleryPreviewOverlay({
     initialIndex = 0,
     saveFilename = "图片.jpg",
     originRect,
+    onFavorite,
     onClose,
 }: {
     images: string[];
     initialIndex?: number;
     saveFilename?: string;
     originRect?: GalleryOriginRect | null;
+    onFavorite?: () => void | Promise<void>;
     onClose: () => void;
 }) {
     const [index, setIndex] = useState(() => Math.max(0, Math.min(images.length - 1, initialIndex)));
@@ -440,15 +442,27 @@ function GalleryPreviewOverlay({
             >
                 <X size={20}/>
             </button>
-            <button
-                type="button"
-                disabled={saving}
-                onPointerDown={event => event.stopPropagation()}
-                onClick={event => { event.stopPropagation(); void handleSave(); }}
-                style={{ position: "absolute", left: "50%", bottom: "max(env(safe-area-inset-bottom, 0px), 24px)", transform: "translateX(-50%)", padding: "9px 18px", border: "1px solid rgba(255,255,255,.18)", borderRadius: 99, color: "white", background: "rgba(255,255,255,.12)", backdropFilter: "blur(12px)", fontSize: 13 }}
-            >
-                {saving ? "保存中…" : "保存当前图片"}
-            </button>
+            <div style={{ position: "absolute", left: "50%", bottom: "max(env(safe-area-inset-bottom, 0px), 24px)", transform: "translateX(-50%)", display: "flex", gap: 12, alignItems: "center" }}>
+                {onFavorite && (
+                    <button
+                        type="button"
+                        onPointerDown={event => event.stopPropagation()}
+                        onClick={event => { event.stopPropagation(); void onFavorite(); }}
+                        style={{ padding: "9px 18px", border: "1px solid rgba(255,255,255,.18)", borderRadius: 99, color: "white", background: "rgba(255,255,255,.12)", backdropFilter: "blur(12px)", fontSize: 13 }}
+                    >
+                        收藏
+                    </button>
+                )}
+                <button
+                    type="button"
+                    disabled={saving}
+                    onPointerDown={event => event.stopPropagation()}
+                    onClick={event => { event.stopPropagation(); void handleSave(); }}
+                    style={{ padding: "9px 18px", border: "1px solid rgba(255,255,255,.18)", borderRadius: 99, color: "white", background: "rgba(255,255,255,.12)", backdropFilter: "blur(12px)", fontSize: 13 }}
+                >
+                    {saving ? "保存中…" : "保存当前图片"}
+                </button>
+            </div>
         </div>,
         document.body,
     );
@@ -467,6 +481,7 @@ export function MediaPreviewOverlay({
     saveFilename,
     onRegenerate,
     regenerating,
+    onFavorite,
     onClose,
 }: {
     imageUrl?: string | null;
@@ -477,6 +492,8 @@ export function MediaPreviewOverlay({
     saveFilename?: string;
     onRegenerate?: () => void;
     regenerating?: boolean;
+    /** 收藏当前图片/消息（J 线 chat-history-media 传入）；存在时展示「收藏」按钮 */
+    onFavorite?: () => void | Promise<void>;
     onClose: () => void;
 }) {
     // Keep hooks unconditional even when this component switches between single-image and collection mode.
@@ -494,7 +511,7 @@ export function MediaPreviewOverlay({
         return () => document.removeEventListener("phone-swipe-back", handleSwipeBack, true);
     }, [galleryImages?.length, onClose]);
     if (galleryImages && galleryImages.length > 1) {
-        return <GalleryPreviewOverlay images={galleryImages} initialIndex={initialIndex} originRect={originRect} saveFilename={saveFilename} onClose={onClose} />;
+        return <GalleryPreviewOverlay images={galleryImages} initialIndex={initialIndex} originRect={originRect} saveFilename={saveFilename} onFavorite={onFavorite} onClose={onClose} />;
     }
     // 保存要重新拉一次图片，慢网络下会卡一下——按钮上给个状态
     if (typeof document === "undefined") return null;
@@ -514,6 +531,19 @@ export function MediaPreviewOverlay({
                 </div>
             ) : null}
             <div style={{ display: "flex", gap: 12 }} onClick={e => e.stopPropagation()}>
+                {onFavorite && (
+                    <button
+                        type="button"
+                        onPointerDown={e => e.stopPropagation()}
+                        onClick={e => {
+                            e.stopPropagation();
+                            void onFavorite();
+                        }}
+                        style={ACTION_BUTTON_STYLE}
+                    >
+                        收藏
+                    </button>
+                )}
                 {imageUrl && saveFilename && (
                     <button
                         onPointerDown={e => e.stopPropagation()}

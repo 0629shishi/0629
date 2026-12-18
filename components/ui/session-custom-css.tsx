@@ -14,12 +14,16 @@ import { extractCssImports, scopeSessionCSS } from "@/lib/css-scoper";
  * <link> 带 precedence 属性由 React 19 提升进 <head> 并按 href 去重，跨重渲染
  * 保持稳定；字体加载失败只缺字体，不影响其余自定义样式。
  */
-export function SessionCustomCSS({ css, scope }: { css: string; scope: string }) {
+export function SessionCustomCSS({ css, scope, priority = false }: { css: string; scope: string; priority?: boolean }) {
     const { imports, body } = useMemo(() => {
         const extracted = extractCssImports(css || "");
         return { imports: extracted.imports, body: extracted.css };
     }, [css]);
-    const scoped = useMemo(() => scopeSessionCSS(body, scope), [body, scope]);
+    // 与 J 线保持同一提权思路：priority 时给作用域追加 :not(#id)，
+    // 用一个 ID 级特异性压过普通样式，而不是使用会干扰动画的 !important。
+    // M 线 scopeSessionCSS 只做选择器前缀拼接，因此在传入前增强 scope 字符串即可，无需改 lib。
+    const effectiveScope = priority ? `${scope}:not(#story-css-priority-reserved)` : scope;
+    const scoped = useMemo(() => scopeSessionCSS(body, effectiveScope), [body, effectiveScope]);
 
     return (
         <>

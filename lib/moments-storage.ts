@@ -32,6 +32,13 @@ let _commentsCache: MomentComment[] | null = null;
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;
 
+/** 图片备份回写后同步内存中的朋友圈图片字段（合并自 jianchu 线）。 */
+export function refreshMomentImageRecord(row: MomentPost) {
+    if (_postsCache) {
+        _postsCache = _postsCache.map(post => post.id === row.id ? { ...post, photoUrl: row.photoUrl } : post);
+    }
+}
+
 export function hydrateMomentsStorage(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return Promise.resolve();
     if (_hydratePromise) return _hydratePromise;
@@ -373,6 +380,8 @@ export type MomentsInteractionConfig = {
     bilingualTranslationPrompt: string;
     // 禁止自动发帖的角色（只关调度发帖；评论/点赞/手动立即发帖不受影响）
     autoPostDisabledCharacterIds: string[];
+    /** 生图模式：scene=场景化配图，legacy=旧版单图。 */
+    imageMode?: "scene" | "legacy";
 };
 
 export const DEFAULT_MOMENTS_CONFIG: MomentsInteractionConfig = {
@@ -388,6 +397,7 @@ export const DEFAULT_MOMENTS_CONFIG: MomentsInteractionConfig = {
     collapseBilingualTranslation: true,
     bilingualTranslationPrompt: DEFAULT_MOMENTS_BILINGUAL_PROMPT,
     autoPostDisabledCharacterIds: [],
+    imageMode: "scene",
 };
 
 export function loadMomentsConfig(): MomentsInteractionConfig {

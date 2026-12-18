@@ -20,6 +20,7 @@ import { resolveCharacterIdReference, resolveSessionCharacterIdentity } from "./
 import { migrateLegacyCharacterIdentityData } from "./character-id-migration";
 import { recordLifeDiagnostic } from "./life/life-diagnostics";
 import { recordPerformanceMetric } from "./performance-diagnostics";
+import { loadChatScope } from "./chat-scope-storage";
 
 export const DEFAULT_VISION_IMAGE_PROMPT_LIMIT = 1;
 export const MAX_VISION_IMAGE_PROMPT_LIMIT = 20;
@@ -103,6 +104,24 @@ export type ChatSession = {chatAccountId?: string;
     groupMutes?: Record<string, string>; // (characterId | "self") → mute expiry ISO
     allowAdminActionsOnUser?: boolean; // characters may kick/mute the user (default off)
     isSpectator?: boolean; // 围观群：用户不在群内，只能生成/线下
+    /** 视频通话内是否展示动作按钮（合并自 jianchu 线）。 */
+    videoCallActions?: boolean;
+    /** 允许剧情自动化在离线状态下强制推进故事。 */
+    allowForcedOfflineStory?: boolean;
+    /** 剧情自动化（主动开场/到达/强度）的会话级配置。 */
+    storyAutomation?: Partial<import("./chat-automation").StoryAutomation>;
+    /** 用户在查手机里给对方备注的操作记录 id 列表。 */
+    reversePhoneRemarkOperations?: string[];
+    /** 线上聊天附加中文角色独白提示词，使用现有思考展示区；默认关闭。 */
+    chineseThinkingPromptEnabled?: boolean;
+    /** 展示用中文独白的目标字数；未设置时约 100 字。 */
+    chineseThinkingPromptLength?: import("./chinese-thinking-prompt").ChineseThinkingPromptLength;
+    /** 聊天界面风格：classic=经典普通，imessage=苹果拟态 */
+    chatUiStyle?: "classic" | "imessage";
+    /** 美化预设：classic=经典实色，glass=拟态半透玻璃 */
+    beautyPreset?: "classic" | "glass";
+    /** 兼容旧版开关 */
+    glassBubblesEnabled?: boolean;
 };
 
 export type ChatChannel =
@@ -145,6 +164,8 @@ export type ChatMessage = {
         | "poke" | "sticker" | "quote" | "dice"
         | "voice_call" | "video_call"
         | "meeting_invite"
+        | "listening_invite"
+        | "moment_share"
         | "accept_red_packet" | "decline_red_packet" | "accept_transfer" | "decline_transfer"
         | "payment_request" | "accept_payment_request" | "decline_payment_request"
         | "music" | "music_share" | "music_notify" | "music_not_found"
@@ -177,6 +198,20 @@ export type ChatMessage = {
     channel?: ChatChannel;
     mediaUrl?: string;
     mediaData?: {
+        /** 一起听邀请卡片状态（合并自 jianchu 线）。 */
+        listeningInvite?: { roomId: string; initiator: "user" | "character"; response?: "accepted" | "declined"; title?: string; artist?: string; coverUrl?: string };
+        /** 反向查手机操作关联 id。 */
+        reversePhoneOperationId?: string;
+        /** 查手机中角色发起的操作关联 id。 */
+        characterPhoneOperationId?: string;
+        /** 反向查手机操作的操作者 id。 */
+        reversePhoneActorId?: string;
+        /** 手记表态反应消息关联 id。 */
+        personalNoteReactionId?: string;
+        /** 朋友圈封面尝试生成标记。 */
+        momentsCoverAttempted?: boolean;
+        /** 朋友圈分享快照（合并自 jianchu 线）。 */
+        momentShare?: import("./chat-share").MomentShareSnapshot;
         amount?: number;          // 红包/转账金额
         count?: number;           // 红包个数
         label?: string;           // 红包留言/转账备注/照片描述/位置名/表情名
@@ -443,6 +478,18 @@ export type ChatAppSettings = {
     /** 全局聊天提示音配置（新消息/发送消息/来电/致电/挂断），在“全局聊天信息”里设置 */
     globalChatSounds?: ChatSoundsConfig;
     floatingDockEnabled?: boolean; // 悬浮球贴边半隐藏收拢模式（默认关）
+    /** 合并悬浮工具入口（合并自 jianchu 线）。 */
+    combinedFloatingTools?: boolean;
+    /** 角色讨论（roleplay discussion）总开关。 */
+    roleplayDiscussionEnabled?: boolean;
+    /** 剧情自动化的全局默认配置；会话级 storyAutomation 优先。 */
+    storyAutomation?: Partial<import("./chat-automation").StoryAutomation>;
+    globalChineseThinkingPromptEnabled?: boolean;
+    globalChineseThinkingPromptLength?: import("./chinese-thinking-prompt").ChineseThinkingPromptLength;
+    /** 全局聊天界面风格：classic=经典普通，imessage=苹果拟态 */
+    globalChatUiStyle?: "classic" | "imessage";
+    /** 全局美化预设：classic=经典实色，glass=拟态半透玻璃 */
+    globalBeautyPreset?: "classic" | "glass";
 };
 
 // ── 聊天提示音配置 ────────────────────────────────────────────────
@@ -517,6 +564,17 @@ export function resolveChatUserAvatar(
     identityAvatar?: string | null,
 ): string {
     return session?.userAvatarOverride || loadChatAppSettings().globalChatUserAvatar || identityAvatar || "";
+}
+
+/** 聊天 APP 内角色头像：专用聊天头像 > 角色卡头像；其他 APP 仍直接读取角色卡头像。 */
+export function resolveChatCharacterAvatar(
+    character:
+        | { avatar?: string | null; chatAvatar?: string | null; chatAvatarEnabled?: boolean }
+        | null
+        | undefined,
+): string {
+    if (character?.chatAvatarEnabled && character.chatAvatar) return character.chatAvatar;
+    return character?.avatar || "";
 }
 
 /** 聊天背景：单独会话 > 全局聊天信息，私聊与群聊通用。 */
@@ -967,6 +1025,18 @@ let _sortedSessionMessagesSource: ChatMessage[] | null = null;
 let _sortedSessionMessagesLength = -1;
 let _sortedSessionMessagesCache = new Map<string, ChatMessage[]>();
 let _nextMessageOrderBySession = new Map<string, number>();
+
+/** 图片备份回写后同步内存中的聊天图片消息并通知 UI（合并自 jianchu 线）。 */
+export function refreshChatImageRecord(row: ChatMessage) {
+    _messagesCache = _messagesCache.map(message => message.id === row.id ? {
+        ...message,
+        mediaUrl: row.mediaUrl,
+        mediaData: { ...message.mediaData, ...row.mediaData },
+    } : message);
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: row.sessionId } }));
+    }
+}
 
 function invalidateSortedSessionMessageCache(): void {
     _sortedSessionMessagesSource = null;
@@ -1533,16 +1603,21 @@ export function saveChatSessions(sessions: ChatSession[]) {
     else dbPutSessions(refreshed.items);
 }
 
-export function createOrGetSession(contactId: string): ChatSession {
+export function createOrGetSession(contactId: string, chatAccountId?: string | null): ChatSession {
     const sessions = loadChatSessions();
     const characterId = resolveSessionCharacterId({ contactId });
-    const existing = sessions.find(s => s.contactId === contactId || (characterId && s.characterId === characterId));
+    const normalizedAccountId = (chatAccountId === undefined ? loadChatScope().chatAccountId : chatAccountId) || undefined;
+    const existing = sessions.find(s =>
+        (s.contactId === contactId || (characterId && s.characterId === characterId))
+        && (s.chatAccountId || undefined) === normalizedAccountId
+    );
     if (existing) return existing;
 
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         contactId,
         ...(characterId ? { characterId } : {}),
+        ...(normalizedAccountId ? { chatAccountId: normalizedAccountId } : {}),
         unreadCount: 0,
         updatedAt: new Date().toISOString(),
         isPinned: false,

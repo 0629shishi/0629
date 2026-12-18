@@ -456,7 +456,6 @@ export function InterviewMagazineApp({ onClose }: Props) {
       transcript: baseMessages,
       round,
       lastUserAnswer,
-      // @ts-expect-error - legacy signature missing phase
       phase: "嘉宾回答",
     });
     if (!isInterviewRunCurrent(runId)) return;

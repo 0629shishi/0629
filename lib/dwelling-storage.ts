@@ -77,6 +77,13 @@ const db = new DwellingDatabase();
 
 type CachedLayout = { layout: DwellingLayout; updatedAt: string };
 const _layoutCache: Map<string, CachedLayout> = new Map();
+export function refreshDwellingImageRecord(row: DwellingLayoutRow) {
+    const current = _layoutCache.get(row.characterId);
+    if (current) for (const room of current.layout.rooms) {
+        const saved = row.data.rooms.find(item => item.id === room.id);
+        if (saved?.imageAssetId) room.imageAssetId = saved.imageAssetId;
+    }
+}
 const _itemHtmlCache: Map<string, string> = new Map(); // key: `${charId}_${roomId}_${itemId}`
 
 // ── Hydrate on app start ──────────────────────

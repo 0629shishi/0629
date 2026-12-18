@@ -152,7 +152,7 @@ async function withImportedMedia<T>(data: MapPackage, signal: AbortSignal, save:
     const pages = data.pages.map(page => ({ ...page,places:page.places.map(remap), tiles: page.tiles.map(tile => ({ ...tile, mediaId: media.get(tile.mediaId)!.mediaId,
       pixelWidth: media.get(tile.mediaId)!.pixelWidth, pixelHeight: media.get(tile.mediaId)!.pixelHeight })) }));
     return await save(pages,data.rootPlace?remap(data.rootPlace):undefined);
-  } catch (cause) { await Promise.allSettled([...media.values()].map(tile => deleteThemeAsset(tile.mediaId)).concat([...audio.values()].map(deleteMediaRef))); throw cause; }
+  } catch (cause) { await Promise.allSettled([...media.values()].map(tile => deleteThemeAsset(tile.mediaId)).concat([...audio.values()].map((ref) => deleteMediaRef(ref)))); throw cause; }
 }
 export async function importMapPackage(data: MapPackage, worldId: string, characterIds: string[], signal: AbortSignal, asTemplate = data.kind !== "atlas") {
   return withImportedMedia(data, signal, async (pages,rootPlace) => {

@@ -11,6 +11,7 @@ export type MusicTrack = {
     coverUrl?: string;       // data URL or blob URL
     coverManual?: boolean;   // 用户手动换过封面：同步作品/曲目封面时不要覆盖
     lyrics?: string;         // LRC format or plain text
+    tlyrics?: string;        // Translation LRC format
     liked: boolean;
     addedAt: string;         // ISO timestamp
     lastPlayedAt?: string;   // ISO timestamp

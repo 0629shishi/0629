@@ -91,6 +91,9 @@ const MDI_PATHS: Record<IconId, string> = {
   characters: mdiAccount,
   dwelling: mdiHome,
   realitybridge: mdiBridge,
+  // 与 J 线 icon-glyph 映射保持一致：favorites 用书签、facing 用双人像
+  favorites: mdiBookmark,
+  facing: mdiAccountGroup,
 };
 
 export function IconGlyph({ id, className }: IconGlyphProps) {

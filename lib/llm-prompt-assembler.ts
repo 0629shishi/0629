@@ -105,8 +105,8 @@ export interface AssemblerInput {
     phoneAppLabel?: string;
     phoneSnapshotSummary?: string;
     phoneLastRefreshAt?: string;
-    characterRelations?: string;          // formatted world-group relationship marker
-    dwellingContext?: string;               // formatted dwelling layout snapshot for cross-app reference
+    characterRelations?: string | null;   // formatted world-group relationship marker（null=显式清空）
+    dwellingContext?: string | null;      // formatted dwelling layout snapshot（null=显式清空）
     dwellingRoom?: string;
     dwellingFurniture?: string;
     dwellingItem?: string;
@@ -418,8 +418,8 @@ function getMarkerContent(
     longTermMemories?: string,
     regexGroups?: RegexConfig[],
     regexCtx?: RegexContext,
-    characterRelations?: string,
-    dwellingContext?: string,
+    characterRelations?: string | null,
+    dwellingContext?: string | null,
 ): string | null {
     switch (identifier) {
         case "charDescription":
@@ -445,10 +445,14 @@ function getMarkerContent(
         case "memoryLongTerm":
             return longTermMemories?.trim() || null;
         case "characterRelations": {
+            // 显式 null 表示本场景（如独立见面）不注入关系块，也不回退自动生成。
+            if (characterRelations === null) return null;
             const relations = characterRelations?.trim() || formatCharacterRelationsForPrompt(character.id).trim();
             return relations || null;
         }
         case "dwellingContext": {
+            // 显式 null 表示本场景不注入居所上下文，也不读取缓存。
+            if (dwellingContext === null) return null;
             if (dwellingContext?.trim()) return dwellingContext;
             // Auto-load from in-memory cache if not explicitly provided
             const cached = readDwellingLayoutCache(character.id);

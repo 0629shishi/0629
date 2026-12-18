@@ -23,6 +23,7 @@ export type MemoryConfig = {
     maxLongTermEntries: number;
     summarizationEventInterval: number;     // trigger summarization every N events
     coreSummarizationInterval: number;      // trigger core-memory rebuild every N new long-term memories
+    calendarTokenBudget?: number;           // token budget for the memory calendar view
     shortTermTokenBudget: number;           // token limit for short-term event log
     coreMemoryTokenBudget: number;          // token limit for injected core memories
     longTermTokenBudget: number;            // token limit for injected long-term memories
@@ -35,6 +36,7 @@ export type MemoryConfig = {
         xiaohongshu?: boolean; interview_magazine?: boolean; cocreate?: boolean; game?: boolean;
         story?: boolean; vn?: boolean; adventure?: boolean; custom_app?: boolean; photo_wall?: boolean;
         life?: boolean; phone_widget?: boolean; watch?: boolean; global_watch?: boolean; memo?: boolean;
+        facing?: boolean;
     };
     shortTermAllowedSources?: {
         chat?: boolean;
@@ -56,6 +58,7 @@ export type MemoryConfig = {
         watch?: boolean;
         global_watch?: boolean;
         memo?: boolean;
+        facing?: boolean;
     };
     /** 每个消费 APP 从所有已允许来源合并读取的短期记忆总条数上限；0=不限制。最终仍受 shortTermTokenBudget 约束。 */
     /** Internal one-time settings migration marker; does not affect stored memories. */

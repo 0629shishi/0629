@@ -1,5 +1,6 @@
 import type { ImageGenerationSettings, NovelAiPreset } from "./settings-types";
-import { loadBindingConfig, loadImageGenerationSettings, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
+import { loadBindingConfig, loadImageGenerationSettings, resolveBinding, resolveUserIdentity, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
+import type { UserIdentity } from "@/components/settings/user-identity";
 import { applyImageGenerationBinding, getActiveImageGenerationBindingId } from "./image-generation-binding";
 import JSZip from "jszip";
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
@@ -27,6 +28,8 @@ export type ImageGenerationResult = {
   referenceImageCount?: number;
   referenceImageLabels?: string[];
   revisedPrompt?: string;
+  /** 生图调用日志 ID（对齐 J 线 image-call-log）；M 线诊断记录 id 会作为回退填充。 */
+  requestId?: string;
 };
 
 type ExtractedImage =
@@ -822,6 +825,96 @@ function firstUsableOpenAiBindingId(settings: ImageGenerationSettings): string |
   return preset ? `openai:${preset.id}` : undefined;
 }
 
+/**
+ * J 线调用方（剧情插图 / 朋友圈 / 面对面）会按用户身份 ID 读取用户参考图
+ * （settings.userReferences）。M 线 ImageGenerationSettings 类型尚未声明该字段，
+ * 这里用交叉类型增量补齐；运行时存储层若未迁移该字段则为 undefined，调用方均以可选链读取。
+ */
+export type ResolvedImageGenerationSettings = ImageGenerationSettings & {
+  userReferences?: Record<string, {
+    assetId?: string;
+    updatedAt?: number;
+    enabled?: boolean;
+    faceCrop?: { x: number; y: number; size: number };
+  }>;
+};
+
+/** 显式声明本次生图是否携带角色 / 用户参考图，以及使用哪个用户身份（对齐 J 线同名类型）。 */
+export type ImageReferenceSelection = {
+  character: boolean;
+  user: boolean;
+  identity?: UserIdentity | null;
+};
+
+/** 读取“角色 > APP > 全局”绑定解析后实际生效的生图配置（对齐 J 线同名导出）。 */
+export function resolveConfiguredImageGenerationSettings(characterId?: string, appId?: string): ResolvedImageGenerationSettings {
+  return applyImageGenerationBinding(
+    loadImageGenerationSettings(),
+    resolveBinding(loadBindingConfig(), characterId, appId).imageConfigId,
+  );
+}
+
+const IMAGE_COMPOSITION_GUIDANCE = {
+  "no-people": "【构图要求】这是无人空景。只画描述中的场景与物件，不出现人物、脸、身体局部、倒影或剪影。此要求优先于风格预设。",
+  "explicit-people": "【构图要求】只画画面描述明确要求出镜的人，不要根据拍摄者、发帖者、文案或风格预设添加任何人；人物未被明确要求出镜时只画景物。",
+} as const;
+
+/**
+ * J 线参考图板合成：把多张显式 / 身份参考绘制到同一张带文字标签的分格画板，
+ * 让只接收单图的 OpenAI 兼容服务也能拿到全部参考。仅在 J 线选项出现时启用；
+ * M 线原有的多图直传 / buildReferenceCollage 拼图链路保持不变。
+ */
+async function combineLabeledReferenceImages(
+  references: ReadonlyArray<{ dataUrl: string; label: string }>,
+  requireAll = false,
+): Promise<string | null> {
+  if (references.length === 0) return null;
+  if (references.length > 12) throw new Error("本张画面的参考图超过12张，请减少出镜角色或选择纯文字生图。");
+  if (references.length === 1) return references[0].dataUrl;
+  if (typeof document === "undefined") return references[0].dataUrl;
+  try {
+    const items = await Promise.all(references.map(async reference => ({
+      ...reference,
+      image: await loadDataUrlImage(reference.dataUrl),
+    })));
+    const columns = Math.min(2, items.length);
+    const rows = Math.ceil(items.length / columns);
+    const cell = 512;
+    const labelHeight = 46;
+    const gap = 12;
+    const canvas = document.createElement("canvas");
+    canvas.width = columns * cell + (columns + 1) * gap;
+    canvas.height = rows * (cell + labelHeight) + (rows + 1) * gap;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("无法创建参考图画布");
+    context.fillStyle = "#f5f5f5";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    items.forEach((item, index) => {
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+      const x = gap + column * cell;
+      const y = gap + row * (cell + labelHeight);
+      context.fillStyle = "#ffffff";
+      context.fillRect(x, y, cell, cell + labelHeight);
+      const width = item.image.naturalWidth || item.image.width;
+      const height = item.image.naturalHeight || item.image.height;
+      const scale = Math.min(cell / width, cell / height);
+      const drawWidth = width * scale;
+      const drawHeight = height * scale;
+      context.drawImage(item.image, x + (cell - drawWidth) / 2, y + (cell - drawHeight) / 2, drawWidth, drawHeight);
+      context.fillStyle = "#111111";
+      context.font = "600 24px sans-serif";
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.fillText(item.label, x + cell / 2, y + cell + labelHeight / 2, cell - 24);
+    });
+    return canvas.toDataURL("image/png");
+  } catch {
+    if (requireAll) throw new Error("参考图读取或合成失败，请检查各角色图片，或选择纯文字生图。");
+    return references[0].dataUrl;
+  }
+}
+
 async function generateImageFromConfiguredApiInternal(params: {
   description: string;
   characterId?: string;
@@ -839,6 +932,20 @@ async function generateImageFromConfiguredApiInternal(params: {
   settings?: ImageGenerationSettings;
   /** 调用方会自己持久化图片时设为 false，避免媒体缓存里多出一份无引用副本。 */
   storeInMediaCache?: boolean;
+  /** J 线：调用方自行持有生成结果（面对面素材 / 朋友圈任务），false 时不写媒体缓存、mediaRef 返回空串。 */
+  persistResult?: boolean;
+  /** J 线：显式声明角色 / 用户参考图开关与用户身份；一旦传入，参考图加载以该选择为准。 */
+  referenceSelection?: ImageReferenceSelection;
+  /** J 线：单张显式参考图（dataUrl），如面对面上传图、地图扩展边缘图。 */
+  explicitReferenceImage?: string;
+  /** J 线：多张显式参考图（dataUrl 或带标签对象），如按出镜名单解析的角色参考。 */
+  explicitReferenceImages?: ReadonlyArray<string | { dataUrl: string; label?: string }>;
+  /** J 线：构图约束，追加到提示词（无人空景 / 仅明确出镜人物）。 */
+  composition?: "no-people" | "explicit-people";
+  /** J 线：请求竖屏输出（当前尺寸非竖屏时覆盖为 1024x1536）。 */
+  portraitOutput?: boolean;
+  /** J 线：请求横屏输出（当前尺寸非横屏时覆盖为 1536x1024）。 */
+  landscapeOutput?: boolean;
   signal?: AbortSignal;
 }): Promise<ImageGenerationResult | null> {
   const storedSettings = params.settings ?? loadImageGenerationSettings();
@@ -861,6 +968,11 @@ async function generateImageFromConfiguredApiInternal(params: {
 
   const description = params.description.trim();
   if (!description) return null;
+
+  // J 线显式参考图硬上限（参考板最多 12 格）；M 线调用方不传该字段，行为不变。
+  if ((params.explicitReferenceImages?.length ?? 0) > 12) {
+    throw new Error("本张画面的参考图超过12张，请减少出镜角色或选择纯文字生图。");
+  }
 
   const allCharacters = loadCharacters();
   const characterById = new Map(allCharacters.map(character => [character.id, character]));
@@ -909,6 +1021,11 @@ async function generateImageFromConfiguredApiInternal(params: {
   // NovelAI 当前生成接口不接收多张身份参考图。仍传入每位出镜角色的文字身份锚点，
   // 不把多张脸图混成一张参考图，避免模型将多位角色的身份融合。
   if (settings.provider === "novelai") {
+    // NovelAI 生成接口不接收参考图；J 线调用方传入显式参考或要求身份参考时直接报错（与 J 线一致）。
+    if (params.explicitReferenceImage?.trim() || params.explicitReferenceImages?.length
+      || (params.referenceSelection && (params.referenceSelection.character || params.referenceSelection.user))) {
+      throw new Error("当前 NovelAI 生图方式无法使用参考图，请改选文字生图。");
+    }
     const naiApiKey = settings.novelai?.apiKey?.trim();
     if (!naiApiKey) return null;
 
@@ -932,7 +1049,9 @@ async function generateImageFromConfiguredApiInternal(params: {
     const mimeType = data.mimeType || "image/png";
     const blob = base64ToBlob(data.b64, mimeType);
     throwIfAborted(params.signal);
-    const mediaRef = params.storeInMediaCache === false ? "" : await storeMediaBlob(blob, mimeType, "image");
+    const mediaRef = params.storeInMediaCache === false || params.persistResult === false
+      ? ""
+      : await storeMediaBlob(blob, mimeType, "image");
     throwIfAborted(params.signal);
     return {
       mediaRef,
@@ -950,13 +1069,89 @@ async function generateImageFromConfiguredApiInternal(params: {
   // OpenAI 兼容模式：按真实出镜人物分别读取脸部裁切图，让接口知道每张图对应哪位角色。
   const openaiPreset = settings.openaiPresets?.find(preset => preset.id === settings.activeOpenAiPresetId)
     || settings.openaiPresets?.[0];
-  const openaiSettings = openaiPreset ? { ...settings, ...openaiPreset } : settings;
+  const selectedOpenAiSettings = openaiPreset ? { ...settings, ...openaiPreset } : settings;
+  // J 线竖 / 横屏输出要求：当前尺寸方向不符（或无法解析）时覆盖为对应标准尺寸；
+  // M 线调用方不传 portraitOutput / landscapeOutput，尺寸保持用户配置不变。
+  const outputSizeMatch = /^(\d+)x(\d+)$/.exec(selectedOpenAiSettings.size || "");
+  let openaiSettings = selectedOpenAiSettings;
+  if (params.portraitOutput && (!outputSizeMatch || Number(outputSizeMatch[2]) >= Number(outputSizeMatch[1]))) {
+    openaiSettings = { ...selectedOpenAiSettings, size: "1024x1536" };
+  } else if (params.landscapeOutput && (!outputSizeMatch || Number(outputSizeMatch[2]) <= Number(outputSizeMatch[1]))) {
+    openaiSettings = { ...selectedOpenAiSettings, size: "1536x1024" };
+  }
   if (!openaiSettings.apiKey.trim() || !openaiSettings.baseUrl.trim() || !openaiSettings.model.trim()) return null;
 
   let referenceSources: ReferenceSource[] = [];
   const suppliedReferenceImageDataUrl = params.referenceImageDataUrl?.trim() || null;
   if (suppliedReferenceImageDataUrl) {
     referenceSources.push({ label: "补充场景参考", dataUrl: suppliedReferenceImageDataUrl });
+  }
+
+  // ── J 线参考选项：explicitReferenceImage(s) + referenceSelection ─────────────
+  // 任一 J 线参考选项出现即切换到 J 语义：显式图与 selection 指定的身份图统一收集，
+  // 最后合成为带标签参考板发送；不使用这些选项的 M 线调用方完全走原有多图 / 拼图链路。
+  const referenceSelection = params.referenceSelection;
+  const jReferenceMode = referenceSelection !== undefined
+    || params.explicitReferenceImages !== undefined
+    || params.explicitReferenceImage !== undefined;
+  if (params.explicitReferenceImage?.trim()) {
+    referenceSources.push({ label: "本次选用的参考图", dataUrl: params.explicitReferenceImage.trim() });
+  }
+  for (const explicitItem of params.explicitReferenceImages ?? []) {
+    if (typeof explicitItem === "string") {
+      if (explicitItem.trim()) referenceSources.push({ label: "显式参考图", dataUrl: explicitItem.trim() });
+    } else if (explicitItem?.dataUrl) {
+      referenceSources.push({ label: explicitItem.label?.trim() || "显式参考图", dataUrl: explicitItem.dataUrl });
+    }
+  }
+  let jUserReferenceResolved = false;
+  if (jReferenceMode) {
+    // 角色参考：仅当 selection 明确允许时读取主 characterId 的绑定参考（J 线只取主角色）。
+    if (referenceSelection?.character && params.characterId) {
+      const characterReference = settings.characterReferences?.[params.characterId];
+      if (characterReference?.assetId && characterReference.enabled !== false) {
+        const raw = await getChatImageFromIndexedDB(characterReference.assetId);
+        if (raw) {
+          referenceSources.push({
+            label: "角色参考",
+            dataUrl: await normalizeReferenceImageForEdit(raw, characterReference.faceCrop || DEFAULT_IDENTITY_FACE_CROP),
+          });
+        }
+      }
+    }
+    // 用户参考：优先按 selection.identity 的身份 ID 读取 J 线 userReferences；
+    // 缺失时回退 M 线旧的 __user__ 槽位。selection.user=true 但一张图都没拿到时显式报错。
+    if (referenceSelection?.user) {
+      const identityId = referenceSelection.identity?.id
+        ?? resolveUserIdentity(params.characterId, params.appId)?.id
+        ?? undefined;
+      const userReferences = (settings as ResolvedImageGenerationSettings).userReferences;
+      const identityReference = identityId ? userReferences?.[identityId] : undefined;
+      if (identityReference?.assetId && identityReference.enabled !== false) {
+        const raw = await getChatImageFromIndexedDB(identityReference.assetId);
+        if (raw) {
+          referenceSources.push({
+            label: `用户参考：${referenceSelection.identity?.name || "用户"}`,
+            dataUrl: await normalizeReferenceImageForEdit(raw, identityReference.faceCrop),
+          });
+          jUserReferenceResolved = true;
+        }
+      }
+      if (!jUserReferenceResolved) {
+        const legacyUserReference = settings.characterReferences?.["__user__"];
+        if (legacyUserReference?.assetId && legacyUserReference.enabled !== false) {
+          const raw = await getChatImageFromIndexedDB(legacyUserReference.assetId);
+          if (raw) {
+            referenceSources.push({
+              label: "用户本人",
+              dataUrl: await normalizeReferenceImageForEdit(raw, legacyUserReference.faceCrop || DEFAULT_IDENTITY_FACE_CROP),
+            });
+            jUserReferenceResolved = true;
+          }
+        }
+      }
+      if (!jUserReferenceResolved) throw new Error("当前用户参考图未设置、未启用或无法读取。");
+    }
   }
 
   const appendCharacterReference = async (characterId: string) => {
@@ -973,11 +1168,12 @@ async function generateImageFromConfiguredApiInternal(params: {
     }
   };
 
-  {
+  if (!jReferenceMode) {
     // Identity references are automatic by default; only an explicit per-image opt-out disables them.
     // Primary character is first. This ensures the current chat speaker's identity remains the anchor.
     // "current" is a single-speaker shortcut only for one-person images.
     // Explicit multi-character scenes must retain every participant's identity reference.
+    // J 线调用方改由 referenceSelection / explicitReferenceImages 精确控制，跳过这套自动推断。
     const referenceCharacterIds = settings.referenceImageMode === "current" && involvedCharacterIds.length <= 1
       ? involvedCharacterIds.slice(0, 1)
       : involvedCharacterIds;
@@ -985,11 +1181,11 @@ async function generateImageFromConfiguredApiInternal(params: {
       await appendCharacterReference(characterId);
       throwIfAborted(params.signal);
     }
-
   }
 
   // 用户本人使用与普通角色相同的身份参考结构，只有明确列入本次出镜名单时才加入。
-  if (includeUserAppearance) {
+  // J 线模式下用户参考已在上方按 referenceSelection 处理（含身份 ID 与 __user__ 回退）。
+  if (!jReferenceMode && includeUserAppearance) {
     const user = settings.characterReferences?.["__user__"];
     if (user?.assetId) {
       const dataUrl = await getChatImageFromIndexedDB(user.assetId);
@@ -999,36 +1195,62 @@ async function generateImageFromConfiguredApiInternal(params: {
     }
   }
 
-  let collageLegend = "";
-  if (settings.referenceImageMode === "collage" && referenceSources.length > 1) {
-    const collage = await buildReferenceCollage(referenceSources);
-    if (collage) {
-      collageLegend = collage.legend;
-      referenceSources = [{ label: `多人身份参考拼图（${collage.legend}）`, dataUrl: collage.dataUrl }];
-    }
-  }
-
-  const limitedSources = referenceSources.slice(0, 16);
   const referenceImageDataUrls: string[] = [];
   const referenceLabels: string[] = [];
-  for (const source of limitedSources) {
+  let referenceMapPrompt = "";
+  if (jReferenceMode) {
+    // J 线：显式图 + selection 选定的身份图统一合成为一张带标签参考板后发送；
+    // requireAll 时读图 / 合成失败直接报错，避免静默丢掉调用方明确要求的参考。
+    const board = await combineLabeledReferenceImages(
+      referenceSources.map(source => ({ dataUrl: source.dataUrl, label: source.label })),
+      Boolean(referenceSelection || params.explicitReferenceImages?.length),
+    );
     throwIfAborted(params.signal);
-    const normalized = await normalizeReferenceImageForEdit(source.dataUrl, source.crop);
-    referenceImageDataUrls.push(normalized);
-    referenceLabels.push(source.label);
+    if (board) {
+      referenceImageDataUrls.push(board);
+      referenceLabels.push(...referenceSources.map(source => source.label));
+      if (referenceSources.length) {
+        referenceMapPrompt = [
+          `【参考身份顺序】${referenceSources.map((source, index) => `${index + 1}. ${source.label}`).join("；")}`,
+          referenceSources.length > 1
+            ? `【参考图说明】上传的是分格参考板，共 ${referenceSources.length} 格；请按每格下方标签分别还原人物或物件，不要把不同格的身份混合。`
+            : "",
+        ].filter(Boolean).join("\n");
+      }
+    }
+  } else {
+    let collageLegend = "";
+    if (settings.referenceImageMode === "collage" && referenceSources.length > 1) {
+      const collage = await buildReferenceCollage(referenceSources);
+      if (collage) {
+        collageLegend = collage.legend;
+        referenceSources = [{ label: `多人身份参考拼图（${collage.legend}）`, dataUrl: collage.dataUrl }];
+      }
+    }
+
+    const limitedSources = referenceSources.slice(0, 16);
+    for (const source of limitedSources) {
+      throwIfAborted(params.signal);
+      const normalized = await normalizeReferenceImageForEdit(source.dataUrl, source.crop);
+      referenceImageDataUrls.push(normalized);
+      referenceLabels.push(source.label);
+    }
+
+    referenceMapPrompt = referenceLabels.length
+      ? [
+          "【身份参考图对应关系】",
+          ...(collageLegend
+            ? [`参考图1是多人身份参考拼图，编号对应：${collageLegend}。只按编号参考对应人物的形象与画风，不要互换、复制或融合不同角色的身份。`]
+            : referenceLabels.map((label, index) => `参考图${index + 1}对应：${label}。该人物的形象和画风以这张图为准；姿势、表情和场景按本次描述。`)),
+          "每位出镜人物都必须对应自己的参考图，不要互换、复制或融合不同角色的脸；二次元参考图必须保持二次元画风，不得转成三次元写实。"
+        ].join("\n")
+      : "";
   }
 
-  const referenceMapPrompt = referenceLabels.length
-    ? [
-        "【身份参考图对应关系】",
-        ...(collageLegend
-          ? [`参考图1是多人身份参考拼图，编号对应：${collageLegend}。只按编号参考对应人物的形象与画风，不要互换、复制或融合不同角色的身份。`]
-          : referenceLabels.map((label, index) => `参考图${index + 1}对应：${label}。该人物的形象和画风以这张图为准；姿势、表情和场景按本次描述。`)),
-        "每位出镜人物都必须对应自己的参考图，不要互换、复制或融合不同角色的脸；二次元参考图必须保持二次元画风，不得转成三次元写实。"
-      ].join("\n")
-    : "";
+  // J 线构图约束仅在显式传入 composition 时追加；M 线调用方不传该字段，提示词保持不变。
+  const compositionPrompt = params.composition ? IMAGE_COMPOSITION_GUIDANCE[params.composition] : "";
   const prompt = mergePrompt(
-    mergePrompt(description, [identityPrompt, referenceMapPrompt].filter(Boolean).join("\n")),
+    mergePrompt(description, [identityPrompt, referenceMapPrompt, compositionPrompt].filter(Boolean).join("\n")),
     openaiSettings.extraPrompt,
   );
 
@@ -1040,7 +1262,8 @@ async function generateImageFromConfiguredApiInternal(params: {
   const mimeType = data.mimeType || "image/png";
   const blob = base64ToBlob(data.b64, mimeType);
   throwIfAborted(params.signal);
-  const mediaRef = await storeMediaBlob(blob, mimeType, "image");
+  // J 线调用方（面对面素材等）自行持久化 blob；persistResult=false 时不写媒体缓存，mediaRef 返回空串。
+  const mediaRef = params.persistResult === false ? "" : await storeMediaBlob(blob, mimeType, "image");
   throwIfAborted(params.signal);
   return {
     mediaRef,
@@ -1137,7 +1360,9 @@ export async function generateImageFromConfiguredApi(params: Parameters<typeof g
       referenceImageCount: result?.referenceImageCount,
       referenceImageLabels: result?.referenceImageLabels,
     });
-    return result;
+    // M 线没有 J 线 image-call-log 生命周期；用本地诊断记录 id 作为 requestId 回退，
+    // 让 use-facing-scene-generation 等读取方拿到稳定字符串（markImageCall 对未知 id 为 no-op）。
+    return result ? { ...result, requestId: result.requestId ?? baseRecord.id } : result;
   } catch (error) {
     saveImageGenerationCallRecord({
       ...baseRecord,

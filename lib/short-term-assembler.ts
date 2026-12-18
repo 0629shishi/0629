@@ -56,13 +56,26 @@ function formatPhotoDirectiveForPrompt(msg: ChatMessage): string {
 
 export type NativeTimelineEntry = {
     id: string;
-    sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "photo_wall" | "memo" | "life" | "phone_widget" | "watch" | "global_watch";
-    sourceDetail?: "direct" | "group" | "system" | "story" | "chat_offline" | "game" | "diary_entry" | "notewall" | "xiaohongshu" | "black_market_theater" | "interview_issue" | "interview_shared_issue" | "cocreate_project" | "checkphone" | "custom_app_event" | "life_shared_event" | "life_scene_message" | "photo_wall_creation" | "anonymous_qa"; // chat sub-type: 1:1 vs group chat vs system note
+    sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "photo_wall" | "memo" | "life" | "phone_widget" | "watch" | "global_watch" | "facing";
+    sourceDetail?: "direct" | "group" | "system" | "story" | "chat_offline" | "game" | "diary_entry" | "notewall" | "xiaohongshu" | "black_market_theater" | "interview_issue" | "interview_shared_issue" | "cocreate_project" | "checkphone" | "custom_app_event" | "life_shared_event" | "life_scene_message" | "photo_wall_creation" | "anonymous_qa" | "moments_signature" | "moments_cover" | "personal_note_reaction"; // chat sub-type: 1:1 vs group chat vs system note
     authorType?: "user" | "character" | "npc"; // who authored this entry
     postAuthorType?: "user" | "character"; // for moments: who owns the parent post
     sessionId?: string;
+    storySessionId?: string;
     groupSessionId?: string; // for group chat: which group session
     groupName?: string;      // for group chat: display name of the group
+    /** 聊天账号隔离（多账号切换）。 */
+    chatAccountId?: string;
+    /** 面对面身份 ID；null 表示用户身份。 */
+    facingIdentityId?: string | null;
+    userNickname?: string;
+    originalSpeaker?: string;
+    preCorrectionContent?: string;
+    /** 短期记忆修补/补充层标记。 */
+    memorySupplement?: boolean;
+    memoryRawContent?: string;
+    memoryScope?: "short" | "shared";
+    sourceLabel?: string;
     timestamp: string; // ISO date
     content: string;   // formatted content for display / summarization
     momentsMeta?: NativeMomentMeta;
@@ -173,6 +186,8 @@ export function loadNativeTimeline(
         userName?: string;
         appId?: import("./settings-types").ContentAppId;
         excludeOfflineSessionId?: string;
+        /** 面对面 APP 构造上下文时排除当前正在进行的见面，避免重复注入。 */
+        excludeFacingMeetingId?: string;
         memoryTarget?: "short_term" | "long_term" | "core";
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
@@ -1124,6 +1139,12 @@ export function prepareShortTermContext(
         memoryTarget?: "short_term" | "long_term" | "core";
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
+        /** 面对面 APP 构造上下文时排除当前见面。 */
+        excludeFacingMeetingId?: string;
+        /** 按指定用户身份读取（面对面多身份场景）；undefined 走默认解析。 */
+        calendarIdentityId?: string | null;
+        /** 调用方预先加载好的时间线；传入时跳过内部 loadNativeTimeline。 */
+        timeline?: NativeTimelineEntry[];
     },
 ): {
     recentBlocks: RecentBlock[];
@@ -1132,10 +1153,13 @@ export function prepareShortTermContext(
     unifiedRecentItems: UnifiedRecentItem[];
 } {
     const timeAware = resolvePromptTimeAware(options?.timeAware);
-    let timeline: NativeTimelineEntry[] = options?.includeTimeline === false ? [] : loadNativeTimeline(characterId, {
+    let timeline: NativeTimelineEntry[] = options?.timeline
+        ? options.timeline
+        : options?.includeTimeline === false ? [] : loadNativeTimeline(characterId, {
         userName: options?.userName,
         appId: appId as import("./settings-types").ContentAppId,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        excludeFacingMeetingId: options?.excludeFacingMeetingId,
         afterTimestamp: options?.afterTimestamp,
         memoryTarget: options?.memoryTarget,
         timeAware,
@@ -1678,4 +1702,41 @@ export function formatTimelineForSummarization(
         latest: entries[entries.length - 1].timestamp,
         count: entries.length,
     };
+}
+
+// Stable entry identity shared with the memory repair / deletion bookkeeping
+// modules (re-exported here because callers import it from the assembler).
+export { getNativeTimelineEntryKey } from "./native-timeline-key";
+
+/**
+ * Extended options accepted by the async timeline loader. The extra fields cover
+ * the jianchu-line memory calendar / repair / multi-account call sites. The
+ * synchronous loader in this lineage reads local storage directly, so these
+ * flags are accepted for API compatibility; account scoping is additionally
+ * enforced by callers via their own inScope/chatAccountId filters.
+ */
+export type NativeTimelineAsyncOptions = NonNullable<Parameters<typeof loadNativeTimeline>[1]> & {
+    chatAccountId?: string | null;
+    signal?: AbortSignal;
+    includeDeleted?: boolean;
+    includeUnmemorized?: boolean;
+};
+
+/**
+ * Async variant kept for call sites that scan the timeline behind a loading UI
+ * or an AbortController. The underlying scan is synchronous; yielding once lets
+ * the UI paint the loading state, and the signal is checked before/after.
+ */
+export async function loadNativeTimelineAsync(
+    characterId: string,
+    options?: NativeTimelineAsyncOptions,
+): Promise<NativeTimelineEntry[]> {
+    if (options?.signal?.aborted) {
+        throw new DOMException("Timeline scan aborted", "AbortError");
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    options?.signal?.throwIfAborted();
+    const entries = loadNativeTimeline(characterId, options);
+    options?.signal?.throwIfAborted();
+    return entries;
 }

@@ -22,6 +22,7 @@ import {
 } from "@/lib/moments-engine";
 import { previewCalendarPromptPayload } from "@/lib/calendar-engine";
 import { CHAT_APP_SETTINGS_UPDATED_EVENT, hydrateChatStorage, loadChatAppSettings, loadChatContacts, loadChatMessages, loadChatSessions, type ChatMessage, type ChatSession } from "@/lib/chat-storage";
+import { OPEN_FLOATING_TOOL } from "@/lib/roleplay-discussion";
 import { loadCharacters } from "@/lib/character-storage";
 import { getAllPosts } from "@/lib/moments-storage";
 import type { LLMMessage } from "@/lib/llm-prompt-assembler";
@@ -138,7 +139,7 @@ function createPromptPreviewMessage(sessionId: string, content: string, prefix: 
     };
 }
 
-export function DebugPromptPanel() {
+export function DebugPromptPanel({ combined = false }: { combined?: boolean } = {}) {
     const chatState = useSyncExternalStore(subscribeDebugChatState, getDebugChatState, () => null);
     const promptSnapshot = useSyncExternalStore(subscribeDebugPromptSnapshot, getDebugPromptSnapshot, () => null);
     const [collapsed, setCollapsed] = useState(true);
@@ -1148,10 +1149,21 @@ export function DebugPromptPanel() {
         setAdventureWorldId(adventureWorldOptions[0].id);
     }, [adventureWorldId, adventureWorldOptions]);
 
+    // 合并悬浮球模式下入口由 FloatingTools 的三合一球统一派发 OPEN_FLOATING_TOOL
+    useEffect(() => {
+        if (!combined || !enabled) return;
+        const openTool = (event: Event) => {
+            if ((event as CustomEvent).detail !== "prompt-viewer") return;
+            setCollapsed(false);
+        };
+        window.addEventListener(OPEN_FLOATING_TOOL, openTool);
+        return () => window.removeEventListener(OPEN_FLOATING_TOOL, openTool);
+    }, [combined, enabled]);
+
     if (!enabled) return null;
 
     const isPanelOpen = !collapsed;
-    const showFloatingButton = collapsed || floatingDockEnabled;
+    const showFloatingButton = !combined && (collapsed || floatingDockEnabled);
     const isDual = floatingDockEnabled && quickActionEnabled && enabled;
     const isPromptPrimary = !isDual || dockState.primaryTool === "prompt-viewer";
 

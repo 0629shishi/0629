@@ -2,6 +2,7 @@ import Dexie from "dexie";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { resolveNewStorySettings } from "./story-settings-templates";
+import { facingVisibleSegments } from "./facing-reply-format";
 
 export type StoryUiPrefs = {
   hideBubble?: boolean;
@@ -31,6 +32,82 @@ export type StoryUiPrefs = {
   /** @deprecated 旧版按角色保存的插入光标位置；已迁移进公用方案仓库。 */
   quickInputCursor?: "left" | "middle" | "right";
 };
+
+/** 剧情 APP 全局生成能力；不跟角色/多人组/分线走，所有剧情共用。（自 J 线增量合并） */
+export type StoryGlobalSettings = {
+  /** 剧情页打开期间，中止当前剧情角色正在进行的线上主动/追发 API 请求。 */
+  interruptProactiveDuringStory: boolean;
+  /** 生成过程中实时显示正文增量；默认关闭，避免不支持 SSE 的旧接口受影响。 */
+  streamingEnabled: boolean;
+  /** 每轮明确注入当前日期时间，并让历史消息按时间语义参与判断。 */
+  timeAware: boolean;
+  illustration?: StoryIllustrationSettings;
+};
+
+export type StoryIllustrationSettings = {
+  referenceMode?: "text" | "depicted";
+  enabled?: boolean;
+  interval?: number;
+  placement?: "tail" | "middle";
+  descriptionPrompt?: string;
+  extraPrompt?: string;
+  includeUserReference?: boolean;
+  skipNsfw?: boolean;
+};
+
+export const STORY_ILLUSTRATION_INTERVAL = 5;
+
+function normalizeStoryIllustration(value?: StoryIllustrationSettings): StoryIllustrationSettings | undefined {
+  if (!value) return;
+  const interval = value.interval;
+  return {
+    referenceMode: value.referenceMode === "depicted" ? "depicted" : "text",
+    enabled: value.enabled === true,
+    interval: interval && Number.isSafeInteger(interval) && interval > 0 ? interval : STORY_ILLUSTRATION_INTERVAL,
+    placement: value.placement === "middle" ? "middle" : "tail",
+    descriptionPrompt: typeof value.descriptionPrompt === "string" ? value.descriptionPrompt.slice(0, 3000) : "",
+    extraPrompt: typeof value.extraPrompt === "string" ? value.extraPrompt.slice(0, 3000) : "",
+    includeUserReference: value.includeUserReference === true,
+    skipNsfw: value.skipNsfw === true,
+  };
+}
+
+export const STORY_GLOBAL_SETTINGS_EVENT = "story-global-settings-updated";
+const STORY_GLOBAL_SETTINGS_KEY = "ai_phone_story_global_settings_v1";
+registerKvMigration(STORY_GLOBAL_SETTINGS_KEY);
+
+const DEFAULT_STORY_GLOBAL_SETTINGS: StoryGlobalSettings = {
+  interruptProactiveDuringStory: false,
+  streamingEnabled: false,
+  timeAware: true,
+};
+
+export function loadStoryGlobalSettings(): StoryGlobalSettings {
+  try {
+    const parsed = JSON.parse(kvGet(STORY_GLOBAL_SETTINGS_KEY) || "{}") as Partial<StoryGlobalSettings>;
+    return {
+      interruptProactiveDuringStory: parsed.interruptProactiveDuringStory === true,
+      streamingEnabled: parsed.streamingEnabled === true,
+      timeAware: parsed.timeAware !== false,
+      illustration: normalizeStoryIllustration(parsed.illustration),
+    };
+  } catch {
+    return { ...DEFAULT_STORY_GLOBAL_SETTINGS };
+  }
+}
+
+export function saveStoryGlobalSettings(settings: StoryGlobalSettings): void {
+  const normalized: StoryGlobalSettings = {
+    interruptProactiveDuringStory: settings.interruptProactiveDuringStory === true,
+    streamingEnabled: settings.streamingEnabled === true,
+    timeAware: settings.timeAware !== false,
+    illustration: normalizeStoryIllustration(settings.illustration),
+  };
+  kvSet(STORY_GLOBAL_SETTINGS_KEY, JSON.stringify(normalized));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(STORY_GLOBAL_SETTINGS_EVENT, { detail: normalized }));
+  }
+}
 
 /** 快捷输入面板默认选项：成对引号 + 常用标点。 */
 export const STORY_DEFAULT_QUICK_INPUT_OPTIONS = ["“”", "「」", "，", "？", "……"];
@@ -393,6 +470,14 @@ export type StoryGroup = {
 };
 
 export type StorySession = {
+  /** 剧情内日期（YYYY-MM-DD），供年报与时间语义使用；缺省回退消息 createdAt。 */
+  storyDate?: string;
+  /** 面对面续写幂等快照键（J 线）：相同快照重复进入时复用已复制的剧情分线。 */
+  facingSourceKey?: string;
+  /** 该剧情分线来源的面对面会议 id。 */
+  sourceFacingMeetingId?: string;
+  /** 从面对面续写时携带的用户身份；年报按身份过滤剧情会话。 */
+  facingIdentity?: import("@/components/settings/user-identity").UserIdentity | null;
   id: string;
   characterId: string;
   title?: string;
@@ -406,6 +491,14 @@ export type StorySession = {
   branchId?: string;
   branchName?: string;
   branchOrder?: number;
+  /** 由自定义 APP 管理的开场候选集；用于在剧情主线与开场存档之间安全切换。 */
+  openingSetId?: string;
+  /** 当前会话对应的开场候选项。 */
+  openingId?: string;
+  /** 开场切换时自动保存的隐藏存档，不直接展示在剧情分线目录。 */
+  openingArchive?: boolean;
+  /** 隐藏于剧情分线目录；转为正式分线后会被清除。 */
+  hiddenFromBranchList?: boolean;
   createdAt?: string;
   /** 新分线是否允许读取创建前的最近记忆；开启后由 UI 锁定，避免反复改变语义。 */
   inheritRecentMemory?: boolean;
@@ -434,6 +527,8 @@ export type StorySession = {
   lastMessageId?: string;
   lastMessagePreview?: string;
   lastMessageAt?: string;
+  /** 已完成的对话轮数（面对面续写等 J 线流程会写入）。 */
+  completedRounds?: number;
 };
 
 export type StoryMessageRole = "user" | "assistant" | "system";
@@ -450,7 +545,41 @@ export type StoryMessage = {
   regexSignature?: string;
   parserVersion?: number;
   createdAt: string;
+  /** 媒体/图片备份回写的图片引用（J 线字段）。 */
+  imageRef?: string;
+  /** 本轮剧情插图的状态与生成参数。 */
+  illustration?: StoryIllustration;
+  /** 当前激活的回复版本 id；缺省时以消息自身字段为准。 */
+  activeReplyVersionId?: string;
+  /** 同一轮回复的历史版本（重写、配图分别落版本）。 */
+  replyVersions?: StoryReplyVersion[];
+  /** 剧情内事件日期（YYYY-MM-DD）；优先于会话 storyDate 与 createdAt。 */
+  eventDate?: string;
 };
+
+export type StoryIllustrationDetails = {
+  referenceMode?: "text" | "depicted";
+  participantIds?: string[];
+  depictedCharacterIds?: string[];
+  userVisible?: boolean;
+  description: string;
+  characterId: string;
+  useCharacterReference: boolean;
+  useUserReference: boolean;
+};
+
+export type StoryIllustration = ({ state: "ready"; mediaRef: string } | { state: "failed" }) & {
+  details?: StoryIllustrationDetails;
+};
+
+export type StoryReplyContent = Pick<StoryMessage, "rawContent" | "renderedContent" | "storySummary" | "regexSignature" | "parserVersion" | "illustration">;
+export type StoryReplyVersion = StoryReplyContent & { id: string };
+
+/** 取当前激活回复版本；没有版本机制的旧消息回退为消息自身内容。 */
+export function storyReplyVersion(message: StoryMessage): StoryReplyVersion {
+  const { rawContent, renderedContent, storySummary, regexSignature, parserVersion, illustration } = message;
+  return { id: message.activeReplyVersionId ?? message.id, rawContent, renderedContent, storySummary, regexSignature, parserVersion, illustration };
+}
 
 export type StoryProjectionEntry = {
   id: string;
@@ -480,6 +609,19 @@ registerKvMigration(STORY_GROUPS_KEY);
 let _hydrated = false;
 let _sessionsCache: StorySession[] = [];
 let _messagesCache: StoryMessage[] = [];
+
+/** 图片备份恢复后只回写内存缓存中的媒体字段（imageRef/illustration），保留进行中的文本编辑。 */
+export function refreshStoryImageRecord(row: StoryMessage) {
+  _messagesCache = _messagesCache.map(message => message.id === row.id ? {
+    ...message,
+    imageRef: row.imageRef,
+    illustration: row.illustration,
+    replyVersions: message.replyVersions?.map(version => ({
+      ...version,
+      illustration: row.replyVersions?.find(item => item.id === version.id)?.illustration ?? version.illustration,
+    })),
+  } : message);
+}
 
 function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -982,6 +1124,33 @@ export function editStoryMessage(messageId: string, newRawContent: string): void
     storyDb.messages.put(_messagesCache[idx]).catch(() => undefined);
 }
 
+/**
+ * 把生成好的剧情插图写回指定回复版本（J 线增量合并）。
+ * 仅当版本存在且 rawContent 未再变动时写入；激活版本同时更新消息顶层 illustration。
+ * 返回 false 表示剧情已改动或版本不存在，调用方应提示重新打开图片。
+ */
+export function saveStoryIllustration(
+  messageId: string,
+  versionId: string,
+  rawContent: string,
+  illustration?: StoryIllustration,
+): boolean {
+  const index = _messagesCache.findIndex(message => message.id === messageId);
+  const current = _messagesCache[index];
+  if (!current) return false;
+  const active = storyReplyVersion(current);
+  const target = active.id === versionId ? active : current.replyVersions?.find(item => item.id === versionId);
+  if (!target || target.rawContent !== rawContent) return false;
+  const next: StoryMessage = {
+    ...current,
+    illustration: active.id === versionId ? illustration : current.illustration,
+    replyVersions: current.replyVersions?.map(item => item.id === versionId ? { ...item, illustration } : item),
+  };
+  _messagesCache[index] = next;
+  storyDb.messages.put(next).catch(() => undefined);
+  return true;
+}
+
 export function replaceStoryMessages(sessionId: string, messages: StoryMessage[]): void {
   _messagesCache = _messagesCache.filter((message) => message.sessionId !== sessionId);
   _messagesCache.push(...messages);
@@ -1003,7 +1172,7 @@ function compactProjectionText(text: string, maxLen = 160): string {
 
 export function loadStoryProjectionEntries(
   characterId: string,
-  options?: { afterTimestamp?: string; userName?: string; charName?: string; memoryTarget?: "short_term" | "long_term" | "core" }
+  options?: { afterTimestamp?: string; userName?: string; charName?: string; memoryTarget?: "short_term" | "long_term" | "core"; includeUnmemorized?: boolean }
 ): StoryProjectionEntry[] {
   const sessions = _sessionsCache.filter((item) => {
     const participants = item.participantIds?.length ? item.participantIds : [item.characterId];
@@ -1036,4 +1205,88 @@ export function loadStoryProjectionEntries(
   }
 
   return projections;
+}
+
+/**
+ * 把一次“面对面”会议及其全部消息复制为剧情分线，并在跳转前一起提交（自 J 线增量合并）。
+ * 用 meeting.id + 末轮 id/时间 + 场景生成幂等快照键，重复进入时直接复用已建分线。
+ * 多人面对面暂不支持衔接剧情（与 J 线一致，仅允许单一角色）。
+ */
+export async function continueFacingInStory(
+  meeting: import("./facing-storage").FacingMeeting,
+  identity: import("@/components/settings/user-identity").UserIdentity | null,
+): Promise<StorySession> {
+  const participants = [...new Set(meeting.participantIds ?? meeting.mapContext?.participantIds ?? [meeting.characterId])];
+  if (participants.length !== 1) throw new Error("多人面对面不支持衔接剧情。");
+  await hydrateStoryStorage();
+  const lastTurn = meeting.turns[meeting.turns.length - 1];
+  const snapshotKey = JSON.stringify([meeting.id, lastTurn?.id ?? "", meeting.updatedAt, meeting.scene]);
+  const groupId = meeting.characterId;
+  const ownerType = "single" as const;
+  const main = createOrGetStorySession(meeting.characterId, { ownerType, ownerId: groupId, participantIds: participants });
+  let saved!: StorySession;
+  let copied: StoryMessage[] = [];
+  await storyDb.transaction("rw", storyDb.sessions, storyDb.messages, async () => {
+    const existing = (await storyDb.sessions.toArray()).find(item => item.facingSourceKey === snapshotKey);
+    if (existing) {
+      saved = existing;
+      copied = await storyDb.messages.where("sessionId").equals(existing.id).toArray();
+      return;
+    }
+    const now = new Date().toISOString();
+    const id = generateId("story_sess");
+    saved = {
+      ...main,
+      id,
+      branchId: `facing_${generateId("branch")}`,
+      branchName: `面对面续写 · ${meeting.scene?.sceneName || meeting.title || "当前对话"}`,
+      branchOrder: Math.max(0, ..._sessionsCache.filter(s => s.ownerId === groupId).map(s => s.branchOrder ?? 0)) + 1,
+      createdAt: now,
+      updatedAt: now,
+      inheritRecentMemory: false,
+      inheritRecentMemoryLocked: false,
+      independentStory: meeting.type === "independent",
+      autoStartPrompt: undefined,
+      facingSourceKey: snapshotKey,
+      facingIdentity: identity,
+      sourceFacingMeetingId: meeting.id,
+    };
+    const description = `【从面对面继续】当前场景：${meeting.scene?.sceneName ?? "默认场景"}。继续这段已经发生的对话，不重新开场。用户：${identity?.name ?? "用户"}。`;
+    copied = [
+      {
+        id: `${id}:scene`,
+        sessionId: id,
+        role: "system",
+        rawContent: description,
+        createdAt: new Date(Math.max(Date.now(), Date.parse(lastTurn?.at ?? meeting.createdAt) || 0) + 1).toISOString(),
+      },
+      ...meeting.turns.map(turn => ({
+        id: `${id}:facing:${turn.id}`,
+        sessionId: id,
+        role: turn.role,
+        rawContent: `【${turn.sceneName}】${turn.role === "assistant" ? turn.speakerName || "角色" : identity?.name || "用户"}：${turn.segments?.length ? facingVisibleSegments(turn).map(part => part.text).join("\n") : [turn.text, turn.action].filter(Boolean).join("\n")}`,
+        imageRef: turn.imageRef,
+        createdAt: turn.at,
+      })),
+    ];
+    const last = copied[copied.length - 1];
+    saved = {
+      ...saved,
+      lastMessageId: last?.id,
+      lastMessagePreview: last?.rawContent.slice(0, 200),
+      lastMessageAt: last?.createdAt,
+      completedRounds: meeting.completedRounds ?? 0,
+    };
+    await storyDb.sessions.put(saved);
+    await storyDb.messages.bulkPut(copied);
+  });
+  _sessionsCache = [saved, ..._sessionsCache.filter(s => s.id !== saved.id)];
+  _messagesCache = [..._messagesCache.filter(m => m.sessionId !== saved.id), ...copied];
+  const key = `${ownerType}:${groupId}`;
+  let pages: Record<string, string> = {};
+  try { pages = JSON.parse(kvGet("story-active-page-map-v1") ?? "{}"); } catch { /* 损坏的旧值直接重建 */ }
+  kvSet("story-active-page-map-v1", JSON.stringify({ ...pages, [key]: saved.id }));
+  kvSet("story-last-active-character-id", meeting.characterId);
+  kvSet("story-last-active-target-v1", JSON.stringify({ ownerType, ownerId: groupId }));
+  return saved;
 }

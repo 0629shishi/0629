@@ -252,6 +252,9 @@ function recordTimeMs(value: Record<string, unknown>): number | null {
 
 type ImageRangeResult = { skip: boolean; value: unknown };
 
+/** Runs after the read transaction ends; undefined skips a record. */
+export type ExportRecordTransform = (value: unknown, storeName: string) => Promise<unknown>;
+
 /**
  * Build a backup-only copy with old dynamic images removed.
  * Text, messages, posts and comments remain intact; the live IndexedDB record is never mutated.
@@ -308,6 +311,8 @@ async function exportIndexedDbSource(
   collector?: MediaCollector,
   excludeMedia = false,
   imageCutoffMs?: number,
+  transform?: ExportRecordTransform,
+  retainMedia?: (value: any, storeName: string) => boolean,
 ): Promise<IndexedDbSourceBackup> {
   const db = await openDb(source.dbName);
   if (!db) {
@@ -360,9 +365,14 @@ async function exportIndexedDbSource(
         rawRecords[index] = undefined as unknown as StoreRecordBackup;
         const filtered = filterOldDynamicImages(source.dbName, storeName, record.value, imageCutoffMs);
         if (filtered.skip) continue;
+        // 增量自 J 线：序列化前允许 transform 转换/过滤记录（收藏选择性导出），返回 undefined 跳过该记录。
+        const value = transform ? await transform(filtered.value, storeName) : filtered.value;
+        if (value === undefined) continue;
         records.push({
           key: await serializeValue(record.key),
-          value: await serializeValue(filtered.value, collector, { excludeMedia }),
+          value: await serializeValue(value, collector, {
+            excludeMedia: excludeMedia && !retainMedia?.(value, storeName),
+          }),
         });
       }
 
@@ -447,8 +457,10 @@ export async function exportSource(
   collector?: MediaCollector,
   excludeMedia = false,
   imageCutoffMs?: number,
+  transform?: ExportRecordTransform,
+  retainMedia?: (value: any, storeName: string) => boolean,
 ): Promise<SourceBackup> {
-  if (source.type === "indexeddb") return exportIndexedDbSource(source, collector, excludeMedia, imageCutoffMs);
+  if (source.type === "indexeddb") return exportIndexedDbSource(source, collector, excludeMedia, imageCutoffMs, transform, retainMedia);
   if (source.type === "kv") return exportKvSource(source, collector);
   return exportLocalStorageSource(source, collector);
 }

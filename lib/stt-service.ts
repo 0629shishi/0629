@@ -27,6 +27,12 @@ type SpeechRecognitionWindow = Window & {
     webkitSpeechRecognition?: SpeechRecognitionConstructor;
 };
 
+export function isBrowserSpeechRecognitionSupported(): boolean {
+    if (typeof window === "undefined") return false;
+    const w = window as SpeechRecognitionWindow;
+    return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+}
+
 export type STTCallbacks = {
     onInterim: (text: string) => void;
     onFinal: (text: string) => void;

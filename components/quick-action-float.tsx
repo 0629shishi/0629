@@ -23,6 +23,7 @@ import {
 import type { ApiConfig, BindingConfig, BindingSlot, WorldBookConfig } from "@/lib/settings-types";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
+import { OPEN_FLOATING_TOOL } from "@/lib/roleplay-discussion";
 
 type QuickScope = "global" | "character";
 type FloatingPosition = { left: number; top: number };
@@ -55,7 +56,7 @@ function getStatusSafeTop(element: HTMLElement): number {
     return Math.max(72, (Number.isFinite(safeAreaTop) ? safeAreaTop : 48) + 18);
 }
 
-export function QuickActionFloat() {
+export function QuickActionFloat({ combined = false }: { combined?: boolean } = {}) {
     const [enabled, setEnabled] = useState(false);
     const [open, setOpen] = useState(false);
     const [scope, setScope] = useState<QuickScope>("global");
@@ -110,6 +111,18 @@ export function QuickActionFloat() {
         window.addEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, syncEnabled);
         return () => window.removeEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, syncEnabled);
     }, []);
+
+    // 合并悬浮球模式下入口由 FloatingTools 的三合一球统一派发 OPEN_FLOATING_TOOL
+    useEffect(() => {
+        if (!combined || !enabled) return;
+        const openTool = (event: Event) => {
+            if ((event as CustomEvent).detail !== "quick-action") return;
+            reloadData();
+            setOpen(true);
+        };
+        window.addEventListener(OPEN_FLOATING_TOOL, openTool);
+        return () => window.removeEventListener(OPEN_FLOATING_TOOL, openTool);
+    }, [combined, enabled, reloadData]);
 
     useEffect(() => {
         if (!enabled) return;
@@ -431,6 +444,10 @@ export function QuickActionFloat() {
     if (isPromptViewerActive) {
         buttonStyle = { ...buttonStyle, display: "none" };
     }
+    // 合并模式下保留按钮占位（维持定位计算）但隐藏独立悬浮球，入口交给三合一球
+    if (combined) {
+        buttonStyle = { ...buttonStyle, visibility: "hidden", pointerEvents: "none" };
+    }
 
     return (
         <div className="quick-action-layer" ref={layerRef}>
@@ -439,6 +456,8 @@ export function QuickActionFloat() {
                 type="button"
                 className={buttonClass}
                 aria-label="打开快捷操作"
+                aria-hidden={combined || undefined}
+                tabIndex={combined ? -1 : undefined}
                 data-positioned={(isDual ? !!anchor : !!floatingPosition) ? "" : undefined}
                 data-dragging={draggingFloatingButton ? "" : undefined}
                 data-dock-side={floatingDockEnabled ? dockSide : undefined}

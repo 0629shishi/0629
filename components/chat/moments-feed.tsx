@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useLayoutEffect, useRef } from "react";
 import { getAllPosts, deleteMomentPost, getUnreadMomentsNotifications, saveMomentsLastSeen, addMomentComment } from "@/lib/moments-storage";
 import { loadChatContacts } from "@/lib/chat-storage";
+import { getCharacterMomentPosts } from "@/lib/character-moments-profile";
 import { resolveUserIdentity, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
 import { saveChatImageToIndexedDB, getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import type { MomentComment, MomentPost } from "@/lib/moments-types";
@@ -39,9 +40,11 @@ type ActiveMomentComposer = {
 
 type MomentsFeedProps = {
     onCloseApp: () => void;
+    /** 传入角色 id 时进入该角色的朋友圈视角，只显示该角色发表的动态（对齐 J 线联系人页入口） */
+    profileCharacterId?: string;
 };
 
-export function MomentsFeed({ onCloseApp }: MomentsFeedProps) {
+export function MomentsFeed({ onCloseApp, profileCharacterId }: MomentsFeedProps) {
     const [posts, setPosts] = useState<MomentPost[]>([]);
     const [showCompose, setShowCompose] = useState(false);
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -105,10 +108,16 @@ export function MomentsFeed({ onCloseApp }: MomentsFeedProps) {
     useEffect(() => stopLoadMoreAnchorTracking, [stopLoadMoreAnchorTracking]);
 
     const refreshPosts = useCallback(() => {
-        const contactIds = new Set(loadChatContacts().map(c => c.characterId));
-        setPosts(getAllPosts().filter(p => p.authorType === "user" || contactIds.has(p.authorId)));
+        const allPosts = getAllPosts();
+        if (profileCharacterId) {
+            // 角色朋友圈：按 authorType=character + authorId 过滤，结果按时间倒序
+            setPosts(getCharacterMomentPosts(allPosts, profileCharacterId));
+        } else {
+            const contactIds = new Set(loadChatContacts().map(c => c.characterId));
+            setPosts(allPosts.filter(p => p.authorType === "user" || contactIds.has(p.authorId)));
+        }
         setUnreadNotifs(getUnreadMomentsNotifications());
-    }, []);
+    }, [profileCharacterId]);
 
     const captureScrollAnchor = useCallback((): MomentScrollAnchorSnapshot | null => {
         const el = getScrollElement();
